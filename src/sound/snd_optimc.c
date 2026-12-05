@@ -42,6 +42,7 @@
 #include <86box/isapnp.h>
 #include <86box/hdc_ide.h>
 #include <86box/log.h>
+#include <86box/filters.h>
 
 #define PNP_ROM_OPTI931 "roms/sound/opti931/adsrom.bin"
 
@@ -278,7 +279,7 @@ optimc_record_aa_step(ad1848_t *ad1848, int ch, double x)
 }
 
 static void
-optimc_put_buffer(int16_t *buffer, int len, void *priv)
+optimc_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
 {
     optimc_t *optimc = (optimc_t *) priv;
 
@@ -339,11 +340,11 @@ optimc_put_buffer(int16_t *buffer, int len, void *priv)
     sel_r_liner = (((optimc->ad1848.regs[1] & 0xc0) == 0x00) ? 1 : 0);
 
     for (c = 0; c < len * 2; c += 2) {
-        const int32_t cap_l = (int32_t) buffer[c];
-        const int32_t cap_r = (int32_t) buffer[c + 1];
+        const int32_t cap_l = (int32_t) line[c];
+        const int32_t cap_r = (int32_t) line[c + 1];
 
-        /* mic is the mono sum of line-in. truncating division for dc symmetry */
-        const int32_t mic = (cap_l + cap_r) / 2;
+        /* mic is the host's input, mixed to mono. truncating division for dc symmetry */
+        const int32_t mic = ((int32_t) host[c] + (int32_t) host[c + 1]) / 2;
 
         int32_t mix_l = (mic * sel_l_mic) + (cap_l * sel_l_linel);
         int32_t mix_r = (mic * sel_r_mic) + (cap_r * sel_r_liner);
@@ -414,12 +415,12 @@ opti930_get_buffer(int32_t *buffer, uint16_t len, void *priv)
     /* wss part */
     opti930_update_mastervol(optimc);
     ad1848_update(&optimc->ad1848);
-    for (uint16_t c = 0; c < len * 2; c++) {
+    for (int c = 0; c < len * 2; c += 2) {
         double out_l = 0.0;
         double out_r = 0.0;
 
-        out_l = (optimc->ad1848.buffer[c] * optimc->master_l);
-        out_r = (optimc->ad1848.buffer[c + 1] * optimc->master_r);
+        out_l = (low_fir_ad1848(0, (double) optimc->ad1848.buffer[c]) * optimc->master_l);
+        out_r = (low_fir_ad1848(1, (double) optimc->ad1848.buffer[c + 1]) * optimc->master_r);
 
         buffer[c] += (int32_t) out_l;
         buffer[c + 1] += (int32_t) out_r;
@@ -452,8 +453,10 @@ optimc_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 
     /* wss part */
     ad1848_update(&optimc->ad1848);
-    for (uint16_t c = 0; c < len * 2; c++)
-        buffer[c] += (optimc->ad1848.buffer[c] / 2);
+    for (int c = 0; c < len * 2; c += 2) {
+        buffer[c] += (int32_t) (low_fir_ad1848(0, (double) optimc->ad1848.buffer[c]));
+        buffer[c + 1] += (int32_t) (low_fir_ad1848(1, (double) optimc->ad1848.buffer[c + 1]));
+    }
 
     optimc->ad1848.pos = 0;
 }
@@ -1343,7 +1346,7 @@ optimc_init(const device_t *info)
     }
     optimc->ad1848.clock   = sound_source_get_pos_ptr(optimc->src_wss);
     optimc->sb->dsp.clock = sound_source_get_pos_ptr(optimc->sb->src_snd);
-    sound_in_add_handler(optimc_put_buffer, optimc);
+    sound_in_add_split_handler(optimc_put_buffer, optimc);
     sound_in_start_input();
 
     if (optimc->fm_type == FM_YMF278B) {

@@ -89,6 +89,7 @@ extern void *          sound_source_add_stream(uint8_t stream,
                                                void (*get_buffer)(int32_t *buffer, uint16_t len, void *priv),
                                                void *priv);
 extern const int *     sound_source_get_pos_ptr(void *src);
+extern double          sound_source_get_phase(void *src);
 extern void            sound_source_set_rate(void *src, double rate);
 extern void            sound_source_set_rate_by_clock(const int *clock, double rate);
 extern int             sound_source_get_rate(void *src);
@@ -159,7 +160,6 @@ enum {
 };
 
 extern int ppispeakon;
-extern int speakon;
 
 extern int midi_freq;
 extern int midi_buf_size;
@@ -179,8 +179,28 @@ extern void sound_in_remove_handler(void (*put_buffer)(int16_t *buffer,
                                                         int len, void *priv),
                                     void *priv);
 
+/* For cards that tell their inputs apart: host is the host's input (the
+   microphone), line the devices cabled to the line in (sound_in_add_source),
+   both interleaved stereo at the capture rate. Plain handlers get the two
+   mixed. */
+extern void sound_in_add_split_handler(void (*put_split)(int16_t *host, int16_t *line,
+                                                         int len, void *priv),
+                                       void *priv);
+extern void sound_in_remove_split_handler(void (*put_split)(int16_t *host, int16_t *line,
+                                                            int len, void *priv),
+                                          void *priv);
+
 struct pc_timer_t;
 extern uint64_t sound_poll_offset_delay(struct pc_timer_t *timer, uint64_t latch);
+
+/* A device cabled to the sound cards' line in (a TV card's audio out, say).
+   mix() adds `frames` stereo frames at `rate` Hz into buffer, saturating;
+   it is called whenever a card is taking input. Cards with an input
+   selector hear these on Line In only; see sound_in_add_split_handler. */
+extern void sound_in_add_source(void (*mix)(int16_t *buffer, int frames, int rate, void *priv),
+                                void *priv);
+extern void sound_in_remove_source(void (*mix)(int16_t *buffer, int frames, int rate, void *priv),
+                                   void *priv);
 
 extern void sound_in_start_input(void);
 extern void sound_in_stop_input(void);
@@ -415,6 +435,7 @@ extern const device_t mmb_device;
 /* Media Vision */
 extern const device_t thunderboard_device;
 extern const device_t jazz16_device;
+extern const device_t soundman_wave_device;
 
 /* Oak Technology OTI-601 */
 extern const device_t mozart_device;
@@ -427,6 +448,13 @@ extern const device_t opti_82c931_device;
 
 /* PC Speaker */
 extern const device_t speaker_device;
+extern const device_t speaker_pc98_device;
+
+/* PC-98 C-BUS sound boards. */
+extern const device_t pc98_26k_device;
+extern const device_t pc98_86_device;
+extern const device_t pc98_speakboard_device;
+extern const device_t pc98_sparkboard_device;
 
 /* PC-98 C-BUS sound boards. */
 extern const device_t pc98_26k_device;
@@ -447,6 +475,7 @@ extern const device_t soundman_device;
 extern const device_t pssj_device;
 extern const device_t pssj_isa_device;
 extern const device_t pssj_1e0_device;
+extern void           pssj_connect_speaker(void *priv);
 
 /* Tandy PSG */
 extern const device_t tndy_device;

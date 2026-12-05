@@ -92,6 +92,10 @@
 #include <86box/midi.h>
 #include <86box/snd_mpu401.h>
 #include <86box/video.h>
+#include <86box/vid_video_input.h>
+#include <86box/fm_radio.h>
+#include <86box/tv_station.h>
+#include <86box/vid_capture.h>
 #include <86box/path.h>
 #include <86box/plat.h>
 #include <86box/plat_dir.h>
@@ -173,6 +177,16 @@ load_global_general(void)
 }
 
 static void
+load_ffmpeg_path(ini_section_t emulator)
+{
+    const char *path = ini_section_get_string(emulator, "video_input_ffmpeg", "");
+
+    /* The INI reader skips empty values. A quoted empty string records an
+       explicit return to PATH discovery and prevents reimport from other VMs. */
+    snprintf(video_input_ffmpeg, sizeof(video_input_ffmpeg), "%s", strcmp(path, "\"\"") == 0 ? "" : path);
+}
+
+static void
 load_global_emulator(void)
 {
     ini_section_t cat = ini_find_section(global, "Emulator");
@@ -192,6 +206,7 @@ load_global_emulator(void)
     vmm_disabled = ini_section_get_int(cat, "vmm_disabled", 0);
 
     chd_precache_level = ini_section_get_int(cat, "chd_precache_level", 0);
+    load_ffmpeg_path(cat);
 
     p = ini_section_get_string(cat, "vmm_path", NULL);
     if (p != NULL) {
@@ -404,6 +419,7 @@ load_general(void)
 
     enable_overscan  = !!ini_section_get_int(cat, "enable_overscan", 0);
     vid_cga_contrast = !!ini_section_get_int(cat, "vid_cga_contrast", 0);
+    disable_doubling = !!ini_section_get_int(cat, "disable_doubling", 0);
     video_grayscale  = ini_section_get_int(cat, "video_grayscale", 0);
     video_graytype   = ini_section_get_int(cat, "video_graytype", 0);
 
@@ -659,9 +675,16 @@ load_machine(void)
 
     cpu_override             = ini_section_get_int(cat, "cpu_override", 0);
     cpu_override_interpreter = ini_section_get_int(cat, "cpu_override_interpreter", 0);
+    cpu_legacy_808x          = ini_section_get_int(cat, "cpu_legacy_808x", 0);
     cpu_debug_regs_486       = !!ini_section_get_int(cat, "cpu_debug_regs_486", 0);
-    weitek_3167              = !!ini_section_get_int(cat, "weitek_3167", 0);
-    weitek_4167              = !!ini_section_get_int(cat, "weitek_4167", 0);
+    weitek_fpu               = !!ini_section_get_int(cat, "weitek_fpu", 0);
+    /* Migration */
+    if (!weitek_fpu) {
+        weitek_fpu           = !!ini_section_get_int(cat, "weitek_3167", 0);
+        if (!weitek_fpu)
+            weitek_fpu       = !!ini_section_get_int(cat, "weitek_4167", 0);
+    }
+
     cpu_f                    = NULL;
     p                        = ini_section_get_string(cat, "cpu_family", NULL);
     if (p) {
@@ -732,6 +755,11 @@ load_machine(void)
 
     if (mem_size > machine_get_max_ram(machine))
         mem_size = machine_get_max_ram(machine);
+
+    /* PC-98 factory RAM includes 640 KiB conventional memory.  In particular
+       the RA must not inherit the generic 64 KiB default from an empty INI. */
+    if (IS_ARCH(machine, MACHINE_PC98) && mem_size < machine_get_min_ram(machine))
+        mem_size = machine_get_min_ram(machine);
 
     cpu_use_dynarec = !!ini_section_get_int(cat, "cpu_use_dynarec", 0);
     fpu_softfloat = !!ini_section_get_int(cat, "fpu_softfloat", 0);
@@ -1171,6 +1199,8 @@ load_sound(void)
     sb_input_rate = ini_section_get_int(cat, "sound_input_rate", FREQ_44100);
     if (sb_input_rate != FREQ_44100 && sb_input_rate != FREQ_48000)
         sb_input_rate = FREQ_44100;
+
+    fm_radio_load_ini(config);
 }
 
 /* Load "Network" section. */
@@ -1803,7 +1833,7 @@ load_storage_controllers(void)
         ini_section_delete_var(cat, "cassette_ui_writeprot");
     }
 
-    for (int c = 0; c < 2; c++) {
+    for (int c = 0; c < CART_NUM; c++) {
         sprintf(temp, "cartridge_%02i_fn", c + 1);
         p = ini_section_get_string(cat, temp, "");
 
@@ -1880,6 +1910,14 @@ load_hard_disks(void)
                 max_tracks = 2047;
                 break;
 
+            case HDD_BUS_SASI:
+                /* Host-image CHS only.  The PC-9801-27 wrapper
+                 * supplies the guest-visible SASI geometry. */
+                max_spt    = 255;
+                max_hpc    = 255;
+                max_tracks = 266305;
+                break;
+
             case HDD_BUS_XTA:
                 max_spt    = 63;
                 max_hpc    = 16;
@@ -1946,6 +1984,13 @@ load_hard_disks(void)
         sprintf(temp, "hdd_%02i_xta_channel", c + 1);
         if (hdd[c].bus_type == HDD_BUS_XTA)
             hdd[c].xta_channel = !!ini_section_get_int(cat, temp, c & 1);
+        else
+            ini_section_delete_var(cat, temp);
+
+        /* SASI */
+        sprintf(temp, "hdd_%02i_sasi_channel", c + 1);
+        if (hdd[c].bus_type == HDD_BUS_SASI)
+            hdd[c].sasi_channel = !!ini_section_get_int(cat, temp, c & 1);
         else
             ini_section_delete_var(cat, temp);
 
@@ -2055,6 +2100,9 @@ load_hard_disks(void)
             ini_section_delete_var(cat, temp);
 
             sprintf(temp, "hdd_%02i_xta_channel", c + 1);
+            ini_section_delete_var(cat, temp);
+
+            sprintf(temp, "hdd_%02i_sasi_channel", c + 1);
             ini_section_delete_var(cat, temp);
 
             sprintf(temp, "hdd_%02i_esdi_channel", c + 1);
@@ -2957,6 +3005,8 @@ load_other_peripherals(void)
     char         *p;
     char          temp[512];
 
+    capture_card_type = capture_card_get_from_internal_name(ini_section_get_string(cat, "capture_card", "none"));
+
     bugger_enabled         = !!ini_section_get_int(cat, "bugger_enabled", 0);
     postcard_enabled       = !!ini_section_get_int(cat, "postcard_enabled", 0);
     unittester_enabled     = !!ini_section_get_int(cat, "unittester_enabled", 0);
@@ -3230,6 +3280,33 @@ config_load_global(void)
     load_global();
 }
 
+static void
+migrate_global_ffmpeg_path(const char *legacy_path)
+{
+    if (!legacy_path[0] || ini_has_entry(ini_find_section(global, "Emulator"), "video_input_ffmpeg"))
+        return;
+
+    /* Another instance may already have configured the path. Update just
+       this entry in a fresh copy of the global settings. */
+    ini_t         file = ini_read(global_cfg_path);
+    ini_section_t emulator = ini_find_section(file, "Emulator");
+    const char   *path = ini_section_get_string(emulator, "video_input_ffmpeg", NULL);
+
+    if (!path) {
+        if (!file)
+            file = ini_new();
+        emulator = ini_find_or_create_section(file, "Emulator");
+        ini_section_set_string(emulator, "video_input_ffmpeg", legacy_path);
+        ini_write(file, global_cfg_path);
+        path = legacy_path;
+    }
+
+    ini_section_t global_emulator = ini_find_or_create_section(global, "Emulator");
+    ini_section_set_string(global_emulator, "video_input_ffmpeg", path);
+    load_ffmpeg_path(global_emulator);
+    ini_close(file);
+}
+
 /* Load the specified or a default configuration file. */
 /* Returns 0 when the user chose not to load the configuration. */
 int
@@ -3237,6 +3314,7 @@ config_load(void)
 {
     int           i;
     ini_section_t c;
+    char          legacy_ffmpeg[sizeof(video_input_ffmpeg)] = "";
 
     config_unsupported_count   = 0;
     config_unsupported_machine = 0;
@@ -3262,6 +3340,7 @@ config_load(void)
         cpu_f = (cpu_family_t *) &cpu_families[0];
         cpu   = 0;
 
+        capture_card_type    = CAPTURE_CARD_NONE;
         kbd_req_capture      = 0;
         hide_status_bar      = 0;
         hide_tool_bar        = 0;
@@ -3272,9 +3351,9 @@ config_load(void)
         pause_on_sleep        = 1;
 
         cpu_override_interpreter = 0;
+        cpu_legacy_808x          = 0;
         cpu_debug_regs_486       = 0;
-        weitek_3167              = 0;
-        weitek_4167              = 0;
+        weitek_fpu               = 0;
 
         fpu_type               = fpu_get_type(cpu_f, cpu, "none");
         gfxcard[0]             = video_get_video_from_internal_name("cga");
@@ -3355,6 +3434,12 @@ config_load(void)
         load_floppy_and_cdrom_drives(); /* Floppy and CD-ROM drives */
         load_other_removable_devices(); /* Other removable devices */
         load_other_peripherals();       /* Other peripherals */
+        const device_t *capture_device = NULL;
+        if (machine_has_bus(machine, MACHINE_BUS_PCI) && capture_card_type != CAPTURE_CARD_NONE)
+            capture_device = capture_card_get_device(capture_card_type);
+        video_input_load_ini(config, machine, gfxcard[0], gfxcard[1], capture_device,
+                             legacy_ffmpeg, sizeof(legacy_ffmpeg));
+        tv_station_load_ini(config);
 #ifndef USE_SDL_UI
         load_gl3_shaders();             /* GL3 Shaders */
         load_vk_shaders();              /* VK Shaders */
@@ -3394,6 +3479,8 @@ config_load(void)
 
     if (!config_ask_unsupported())
         return 0;
+
+    migrate_global_ffmpeg_path(legacy_ffmpeg);
 
     /* Move the key bindings taken from this configuration to the global one,
        one at a time, as another instance may have changed it since it was
@@ -3479,6 +3566,9 @@ save_global_emulator(void)
         ini_section_set_int(cat, "chd_precache_level", chd_precache_level);
     else
         ini_section_delete_var(cat, "chd_precache_level");
+
+    if (video_input_ffmpeg[0] || ini_has_entry(cat, "video_input_ffmpeg"))
+        ini_section_set_string(cat, "video_input_ffmpeg", video_input_ffmpeg[0] ? video_input_ffmpeg : "\"\"");
 
     if (vmm_disabled != 0)
         ini_section_set_int(cat, "vmm_disabled", vmm_disabled);
@@ -3684,6 +3774,11 @@ save_general(void)
     else
         ini_section_set_int(cat, "vid_cga_contrast", vid_cga_contrast);
 
+    if (disable_doubling == 0)
+        ini_section_delete_var(cat, "disable_doubling");
+    else
+        ini_section_set_int(cat, "disable_doubling", disable_doubling);
+
     if (video_grayscale == 0)
         ini_section_delete_var(cat, "video_grayscale");
     else
@@ -3860,20 +3955,23 @@ save_machine(void)
         ini_section_set_int(cat, "cpu_override_interpreter", cpu_override_interpreter);
     else
         ini_section_delete_var(cat, "cpu_override_interpreter");
+
+    if (cpu_legacy_808x)
+        ini_section_set_int(cat, "cpu_legacy_808x", cpu_legacy_808x);
+    else
+        ini_section_delete_var(cat, "cpu_legacy_808x");
     if (cpu_debug_regs_486)
         ini_section_set_int(cat, "cpu_debug_regs_486", cpu_debug_regs_486);
     else
         ini_section_delete_var(cat, "cpu_debug_regs_486");
 
-    if (weitek_3167)
-        ini_section_set_int(cat, "weitek_3167", weitek_3167);
+    if (weitek_fpu)
+        ini_section_set_int(cat, "weitek_fpu", weitek_fpu);
     else
-        ini_section_delete_var(cat, "weitek_3167");
+        ini_section_delete_var(cat, "weitek_fpu");
 
-    if (weitek_4167)
-        ini_section_set_int(cat, "weitek_4167", weitek_4167);
-    else
-        ini_section_delete_var(cat, "weitek_4167");
+    ini_section_delete_var(cat, "weitek_3167");
+    ini_section_delete_var(cat, "weitek_4167");
 
     /* Downgrade compatibility with the previous CPU model system. */
     ini_section_delete_var(cat, "cpu_manufacturer");
@@ -4028,6 +4126,8 @@ save_video(void)
         ini_section_set_int(cat, "video_fullscreen_scale_maximized", video_fullscreen_scale_maximized);
 
     ini_delete_section_if_empty(config, cat);
+    video_input_save_ini(config);
+    tv_station_save_ini(config);
 }
 
 /* Save "Input Devices" section. */
@@ -4207,6 +4307,8 @@ save_sound(void)
         ini_section_set_int(cat, "sound_input_rate", sb_input_rate);
 
     ini_delete_section_if_empty(config, cat);
+
+    fm_radio_save_ini(config);
 }
 
 /* Save "Network" section. */
@@ -4649,7 +4751,7 @@ save_storage_controllers(void)
 
     ini_section_delete_var(cat, "cassette_writeprot");
 
-    for (c = 0; c < 2; c++) {
+    for (c = 0; c < CART_NUM; c++) {
         sprintf(temp, "cartridge_%02i_fn", c + 1);
 
         if (strlen(cart_fns[c]) == 0)
@@ -4689,6 +4791,11 @@ save_other_peripherals(void)
 {
     ini_section_t cat = ini_find_or_create_section(config, "Other peripherals");
     char          temp[512];
+
+    if (capture_card_type == CAPTURE_CARD_NONE)
+        ini_section_delete_var(cat, "capture_card");
+    else
+        ini_section_set_string(cat, "capture_card", capture_card_get_internal_name(capture_card_type));
 
     if (bugger_enabled == 0)
         ini_section_delete_var(cat, "bugger_enabled");
@@ -4932,6 +5039,12 @@ save_hard_disks(void)
         sprintf(temp, "hdd_%02i_xta_channel", c + 1);
         if (hdd_is_valid(c) && (hdd[c].bus_type == HDD_BUS_XTA))
             ini_section_set_int(cat, temp, hdd[c].xta_channel);
+        else
+            ini_section_delete_var(cat, temp);
+
+        sprintf(temp, "hdd_%02i_sasi_channel", c + 1);
+        if (hdd_is_valid(c) && (hdd[c].bus_type == HDD_BUS_SASI))
+            ini_section_set_int(cat, temp, hdd[c].sasi_channel);
         else
             ini_section_delete_var(cat, temp);
 

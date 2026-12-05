@@ -60,6 +60,7 @@ typedef struct svga_t {
     uint8_t fast;
     uint8_t chain4;
     uint8_t chain2_write;
+    uint8_t chain2_page_select;
     uint8_t chain2_read;
     uint8_t ext_overscan;
     uint8_t bus_size;
@@ -301,6 +302,8 @@ typedef struct svga_t {
     uint16_t ksc5601_english_font_type;
 
     int vertical_linedbl;
+    int doubling_swapped; /* a lowres renderer was replaced by its highres counterpart */
+    int doubling_disabled; /* disable_doubling as last applied by recalctimings */
 
     /*Used to implement CRTC[0x17] bit 2 hsync divisor*/
     int hsync_divisor;
@@ -486,6 +489,8 @@ extern uint32_t bt473_ramdac_get_overlay(void *priv, int index);
 
 extern void    bt481_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga);
 extern uint8_t bt481_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga);
+extern void    bt481_render_24bpp_lowres(svga_t *svga);
+extern void    bt481_render_24bpp_highres(svga_t *svga);
 extern void    bt481_recalctimings(void *priv, svga_t *svga);
 
 extern void    bt48x_ramdac_out(uint16_t addr, int rs2, int rs3, uint8_t val, void *priv, svga_t *svga);
@@ -493,6 +498,11 @@ extern uint8_t bt48x_ramdac_in(uint16_t addr, int rs2, int rs3, void *priv, svga
 extern void    bt48x_set_port_select(void *priv, int selected, svga_t *svga);
 extern void    bt48x_recalctimings(void *priv, svga_t *svga);
 extern void    bt48x_hwcursor_draw(svga_t *svga, int displine);
+extern int     bt48x_clock_doubled(const void *priv);
+extern int     bt48x_interlaced(const void *priv);
+extern int     bt48x_clut_bypass(const void *priv);
+extern int     bt48x_clut_contiguous(const void *priv);
+extern int     bt48x_rgb565(const void *priv);
 
 extern void    ibm_rgb528_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga);
 extern uint8_t ibm_rgb528_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga);

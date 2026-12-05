@@ -27,6 +27,7 @@
 #include <86box/86box.h>
 #include <86box/cdrom.h>
 #include <86box/device.h>
+#include <86box/machine.h>
 #include <86box/midi.h>
 #include <86box/plat.h>
 #include <86box/thread.h>
@@ -49,8 +50,14 @@ typedef struct {
 
 typedef struct {
     void (*put_buffer)(int16_t *buffer, int len, void *priv);
+    void (*put_split)(int16_t *host, int16_t *line, int len, void *priv);
     void *priv;
 } sound_in_handler_t;
+
+typedef struct {
+    void (*mix)(int16_t *buffer, int frames, int rate, void *priv);
+    void *priv;
+} sound_in_source_t;
 
 int  sound_card_current[SOUND_CARD_MAX] = { 0, 0, 0, 0 };
 /* No longer advanced: the sources of the cards carry their own clocks.
@@ -84,6 +91,7 @@ unsigned long long src_freqs[I_MAX] = {
 #define NUM_YM2151_HANDLERS 16
 #define NUM_WAVETABLE_HANDLERS 16
 #define NUM_SOUND_IN_HANDLERS 16
+#define NUM_SOUND_IN_SOURCES  4
 #define SNDIN_OUTAGE_TICKS 5
 #define SNDIN_REOPEN_TICKS 10
 #define SNDIN_WEDGED_TICKS 500
@@ -91,6 +99,8 @@ unsigned long long src_freqs[I_MAX] = {
 #define SNDIN_MAX_WEDGE_ATTEMPTS 3
 
 static sound_in_handler_t sound_in_handlers[NUM_SOUND_IN_HANDLERS] = { 0 };
+static sound_in_source_t  sound_in_sources[NUM_SOUND_IN_SOURCES]   = { 0 };
+static uint8_t            sound_in_sources_num                     = 0;
 
 static double     cd_audio_volume_lut[256] = { 0.0 };
 
@@ -117,7 +127,9 @@ static int sound_in_had_data = 0;
 static int sound_in_recover_attempts = 0;
 static int sound_in_good_ticks = 0;
 static int sound_in_wedge_attempts = 0;
-static int16_t      sound_input_buffer[SOUNDBUFLEN * 2];
+static int16_t      sound_input_buffer[SOUNDBUFLEN * 2];      /* the host's input */
+static int16_t      sound_input_line_buffer[SOUNDBUFLEN * 2]; /* the cabled devices */
+static int16_t      sound_input_mix_buffer[SOUNDBUFLEN * 2];  /* both, for one-input cards */
 static double       sound_in_tone_hz    = 0.0; /* test tone instead of the host's input */
 static double       sound_in_tone_phase = 0.0;
 static double       sound_in_tone_amp   = 16384.0;
@@ -145,11 +157,6 @@ static const SOUND_CARD sound_cards[] = {
     // clang-format off
     { &device_none                  },
     { &device_internal              },
-    /* NEC C-BUS, added by the PC-9801VX integration. */
-    { &pc98_26k_device              },
-    { &pc98_86_device               },
-    { &pc98_speakboard_device       },
-    { &pc98_sparkboard_device       },
     /* ISA */
     { &adgold_device                },
     { &soundmaster_device           },
@@ -217,6 +224,7 @@ static const SOUND_CARD sound_cards[] = {
     { &pas16_device                 },
     { &pas16d_device                },
     { &jazz16_device                },
+    { &soundman_wave_device         },
     { &mirosound_pcm10_device       },
     { &mozart_device                },
     { &opti_82c930_device           },
@@ -241,6 +249,11 @@ static const SOUND_CARD sound_cards[] = {
     { &ymf701_device                },
     { &ymf718_device                },
     { &ymf719_device                },
+    /* C-BUS */
+    { &pc98_26k_device              },
+    { &pc98_86_device               },
+    { &pc98_speakboard_device       },
+    { &pc98_sparkboard_device       },
     /* MCA */
     { &adlib_mca_device             },
     { &ess_chipchat_16_mca_device   },
@@ -742,6 +755,21 @@ sound_in_add_handler(void (*put_buffer)(int16_t *buffer, int len, void *priv), v
     }
 
     sound_in_handlers[sound_in_handlers_num].put_buffer = put_buffer;
+    sound_in_handlers[sound_in_handlers_num].put_split  = NULL;
+    sound_in_handlers[sound_in_handlers_num].priv        = priv;
+    sound_in_handlers_num++;
+}
+
+void
+sound_in_add_split_handler(void (*put_split)(int16_t *host, int16_t *line, int len, void *priv), void *priv)
+{
+    if (sound_in_handlers_num >= NUM_SOUND_IN_HANDLERS) {
+        sound_log("sound_in_add_split_handler: handler table full, dropping registration\n");
+        return;
+    }
+
+    sound_in_handlers[sound_in_handlers_num].put_buffer = NULL;
+    sound_in_handlers[sound_in_handlers_num].put_split  = put_split;
     sound_in_handlers[sound_in_handlers_num].priv        = priv;
     sound_in_handlers_num++;
 }
@@ -750,13 +778,54 @@ void
 sound_in_remove_handler(void (*put_buffer)(int16_t *buffer, int len, void *priv), void *priv)
 {
     for (uint8_t c = 0; c < sound_in_handlers_num; c++) {
-        if (sound_in_handlers[c].put_buffer == put_buffer
-            && sound_in_handlers[c].priv == priv) {
+        if ((sound_in_handlers[c].put_split == NULL) && (sound_in_handlers[c].put_buffer == put_buffer)
+            && (sound_in_handlers[c].priv == priv)) {
             for (uint8_t i = c; i + 1 < sound_in_handlers_num; i++)
                 sound_in_handlers[i] = sound_in_handlers[i + 1];
             sound_in_handlers_num--;
             memset(&sound_in_handlers[sound_in_handlers_num], 0,
                    sizeof(sound_in_handlers[sound_in_handlers_num]));
+            return;
+        }
+    }
+}
+
+void
+sound_in_remove_split_handler(void (*put_split)(int16_t *host, int16_t *line, int len, void *priv), void *priv)
+{
+    for (uint8_t c = 0; c < sound_in_handlers_num; c++) {
+        if ((sound_in_handlers[c].put_split == put_split) && (sound_in_handlers[c].priv == priv)) {
+            for (uint8_t i = c; (i + 1) < sound_in_handlers_num; i++)
+                sound_in_handlers[i] = sound_in_handlers[i + 1];
+            sound_in_handlers_num--;
+            memset(&sound_in_handlers[sound_in_handlers_num], 0, sizeof(sound_in_handlers[sound_in_handlers_num]));
+            return;
+        }
+    }
+}
+
+void
+sound_in_add_source(void (*mix)(int16_t *buffer, int frames, int rate, void *priv), void *priv)
+{
+    if (!mix || (sound_in_sources_num >= NUM_SOUND_IN_SOURCES)) {
+        sound_log("sound_in_add_source: source table full, dropping registration\n");
+        return;
+    }
+
+    sound_in_sources[sound_in_sources_num].mix  = mix;
+    sound_in_sources[sound_in_sources_num].priv = priv;
+    sound_in_sources_num++;
+}
+
+void
+sound_in_remove_source(void (*mix)(int16_t *buffer, int frames, int rate, void *priv), void *priv)
+{
+    for (uint8_t c = 0; c < sound_in_sources_num; c++) {
+        if ((sound_in_sources[c].mix == mix) && (sound_in_sources[c].priv == priv)) {
+            for (uint8_t i = c; (i + 1) < sound_in_sources_num; i++)
+                sound_in_sources[i] = sound_in_sources[i + 1];
+            sound_in_sources_num--;
+            memset(&sound_in_sources[sound_in_sources_num], 0, sizeof(sound_in_sources[sound_in_sources_num]));
             return;
         }
     }
@@ -991,10 +1060,35 @@ sound_in_poll(UNUSED(void *priv))
                 in_len = want;
             }
 
+            /* Devices cabled to the line in mix on a bus of their own. Cards
+               that tell their inputs apart take the host's input (the
+               microphone) and that line in separately; the others have one
+               input and take both mixed into it. */
+            if (sound_in_sources_num > 0) {
+                if (in_len < want) {
+                    memset(&sound_input_buffer[in_len * 2], 0x00, (want - in_len) * 2 * sizeof(int16_t));
+                    in_len = want;
+                }
+                memset(sound_input_line_buffer, 0x00, in_len * 2 * sizeof(int16_t));
+                for (uint8_t c = 0; c < sound_in_sources_num; c++)
+                    sound_in_sources[c].mix(sound_input_line_buffer, (int) in_len, fill_rate, sound_in_sources[c].priv);
+                for (size_t c = 0; c < (in_len * 2); c++) {
+                    const int v = sound_input_buffer[c] + sound_input_line_buffer[c];
+
+                    sound_input_mix_buffer[c] = (int16_t) ((v < -32768) ? -32768 : ((v > 32767) ? 32767 : v));
+                }
+            } else if (in_len > 0) {
+                memset(sound_input_line_buffer, 0x00, in_len * 2 * sizeof(int16_t));
+                memcpy(sound_input_mix_buffer, sound_input_buffer, in_len * 2 * sizeof(int16_t));
+            }
+
             if (in_len > 0) {
-                for (uint8_t c = 0; c < sound_in_handlers_num; c++)
-                    if (sound_in_handlers[c].put_buffer != NULL)
-                        sound_in_handlers[c].put_buffer(sound_input_buffer, (int) in_len, sound_in_handlers[c].priv);
+                for (uint8_t c = 0; c < sound_in_handlers_num; c++) {
+                    if (sound_in_handlers[c].put_split != NULL)
+                        sound_in_handlers[c].put_split(sound_input_buffer, sound_input_line_buffer, (int) in_len, sound_in_handlers[c].priv);
+                    else if (sound_in_handlers[c].put_buffer != NULL)
+                        sound_in_handlers[c].put_buffer(sound_input_mix_buffer, (int) in_len, sound_in_handlers[c].priv);
+                }
             }
         }
     }
@@ -1053,7 +1147,7 @@ sound_reset(void)
 void
 sound_card_reset(void)
 {
-    device_add(&speaker_device);
+    device_add(IS_ARCH(machine, MACHINE_PC98) ? &speaker_pc98_device : &speaker_device);
 
     sound_card_init();
 
