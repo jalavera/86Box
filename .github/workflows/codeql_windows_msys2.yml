@@ -88,10 +88,10 @@ jobs:
 #            preset: development
 #            slug: -Dev
         ui:
-          - name: Qt 6 GUI
-            id: qt6
+          - name: Qt 5 GUI
+            id: qt5
             qt: on
-            slug: -Qt6
+            slug: -Qt5
             static: off
         environment:
 #          - msystem: MSYS

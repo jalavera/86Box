@@ -85,24 +85,23 @@ jobs:
           - name: SDL GUI
             id: sdl
             qt: off
+            qt6: off
             sdl_shader: on
             slug: -SDL
             static: on
-          - name: Qt 6 GUI
-            id: qt6
+          - name: Qt 5 GUI
+            id: qt5
             qt: on
+            qt6: off
             sdl_shader: off
-            slug: -Qt6
+            slug: -Qt5
             packages: >-
-              qt6-base-dev
-              qt6-base-private-dev
-              qt6-tools-dev
-              qt6-tools-dev-tools
-              qt6-l10n-tools
-              qt6-translations-l10n
+              qtbase5-dev
+              qtbase5-private-dev
+              qttools5-dev
+              qttranslations5-l10n
               libevdev-dev
               libxkbcommon-x11-dev
-              libvulkan-dev
         environment:
           - arch: x86_64
             slug: "-x86_64"
@@ -152,6 +151,7 @@ jobs:
         run: >-
           cmake -S . -B build --preset ${{ matrix.build.preset }}
           -D QT=${{ matrix.ui.qt }}
+          -D USE_QT6=${{ matrix.ui.qt6 }}
           -D USE_SDL_SHADER=${{ matrix.ui.sdl_shader }}
 
       - name: Build
