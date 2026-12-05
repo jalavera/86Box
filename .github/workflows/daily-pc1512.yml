@@ -161,7 +161,7 @@ jobs:
         uses: ./.github/actions/setup-msys2
         with:
           msystem: ${{ matrix.msystem }}
-          qt6: false
+          qt5: true
 
       - name: Configure
         env:
