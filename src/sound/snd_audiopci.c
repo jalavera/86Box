@@ -164,6 +164,8 @@ typedef struct es137x_t {
     int cd_vol_l;
     int cd_vol_r;
 
+    void *line_mon; /* the codec playing the line in */
+
     uint8_t pci_slot;
 
     uint32_t type;
@@ -674,6 +676,23 @@ es137x_read_frame_reg(es137x_t *dev, int frame, int page)
     return ret;
 }
 
+/* The current count is the number of longwords transferred from the buffer
+   (Frame Register 2), so a DAC fetches from its frame address plus the count.
+   A driver that writes the frame registers while the channel runs moves the
+   playback with them: Microsoft's Windows Me driver pauses DAC2 between
+   sounds and starts the next one by setting the count back to 0. What was
+   fetched from the old place is dropped. */
+static void
+es137x_dac_follow_frame(es137x_t *dev, int dac_nr)
+{
+    const uint32_t addr = dev->dac[dac_nr].addr_latch + ((uint32_t) dev->dac[dac_nr].count << 2);
+
+    if (addr != dev->dac[dac_nr].addr) {
+        dev->dac[dac_nr].addr           = addr;
+        dev->dac[dac_nr].buffer_pos_end = dev->dac[dac_nr].buffer_pos;
+    }
+}
+
 static void
 es137x_write_frame_reg(es137x_t *dev, int frame, int page, uint32_t val)
 {
@@ -684,6 +703,7 @@ es137x_write_frame_reg(es137x_t *dev, int frame, int page, uint32_t val)
                    Addressable as longword only */
                 case 0xc:
                     dev->dac[0].addr_latch = val;
+                    es137x_dac_follow_frame(dev, 0);
                     break;
                 /* ADC Frame Register 1, Address 30H, Memory Page 1101b
                    Addressable as longword only */
@@ -710,6 +730,7 @@ es137x_write_frame_reg(es137x_t *dev, int frame, int page, uint32_t val)
                 case 0xc:
                     dev->dac[0].size  = val & 0xffff;
                     dev->dac[0].count = val >> 16;
+                    es137x_dac_follow_frame(dev, 0);
                     break;
                 /* ADC Frame Register 2, Address 34H, Memory Page 1101b
                    Addressable as longword only */
@@ -736,6 +757,7 @@ es137x_write_frame_reg(es137x_t *dev, int frame, int page, uint32_t val)
                    Addressable as longword only */
                 case 0xc:
                     dev->dac[1].addr_latch = val;
+                    es137x_dac_follow_frame(dev, 1);
                     break;
                 /* UART FIFO Register, Address 30H, 34H, 38H, 3CH, Memory Page 1110b, 1111b
                    Addressable as longword only */
@@ -757,6 +779,7 @@ es137x_write_frame_reg(es137x_t *dev, int frame, int page, uint32_t val)
                 case 0xc:
                     dev->dac[1].size  = val & 0xffff;
                     dev->dac[1].count = val >> 16;
+                    es137x_dac_follow_frame(dev, 1);
                     break;
                 /* UART FIFO Register, Address 30H, 34H, 38H, 3CH, Memory Page 1110b, 1111b
                    Addressable as longword only */
@@ -2986,6 +3009,43 @@ es1371_filter_cd_audio(int channel, double *buffer, void *priv)
     *buffer = c;
 }
 
+/* Line In into the output, at CD audio's scale. The ES1370's AK4531 takes it
+   through its line volume (08h/09h) where output mixer switch 10h lets it
+   (bit 4 left, bit 3 right), then the master; the ES1371's AC'97 codec
+   through Line In volume 10h (muted at reset), then the master. */
+static void
+es1370_line_gain(void *priv, double *l, double *r)
+{
+    const es137x_t *dev = (const es137x_t *) priv;
+    const uint8_t   sw  = dev->akm_codec.registers[0x10];
+
+    for (int c = 0; c < 2; c++) {
+        const uint8_t master = dev->akm_codec.registers[c];
+        const double  mvol   = (master & 0x80) ? 0.0 : (akm4531_att_2dbstep_5bits[(master & 0x1f) ^ 0x1f] / 32767.0);
+        const double  lvol   = (sw & (c ? 0x08 : 0x10)) ? akm4531_input_gain(dev, 0x08 + c) : 0.0;
+
+        *(c ? r : l) = mvol * lvol;
+    }
+}
+
+static void
+es1371_line_gain(void *priv, double *l, double *r)
+{
+    const es137x_t *dev = (const es137x_t *) priv;
+    int             vol_l;
+    int             vol_r;
+
+    if (dev->codec == NULL) {
+        *l = *r = 0.0;
+        return;
+    }
+
+    ac97_codec_getattn(dev->codec, 0x10, &vol_l, &vol_r);
+
+    *l = (((double) vol_l / 65536.0) * dev->master_vol_l) / 65536.0;
+    *r = (((double) vol_r / 65536.0) * dev->master_vol_r) / 65536.0;
+}
+
 static inline double
 sinc(double x)
 {
@@ -3083,6 +3143,7 @@ es1370_init(const device_t *info)
     dev->dac_clock[0] = sound_source_get_pos_ptr(dev->src_dac[0]);
     dev->dac_clock[1] = sound_source_get_pos_ptr(dev->src_dac[1]);
     sound_set_cd_audio_filter(es1370_filter_cd_audio, dev);
+    dev->line_mon = sound_line_monitor_add(es1370_line_gain, dev);
 
     dev->gameport = gameport_add(&gameport_pnp_device);
     gameport_remap(dev->gameport, 0x200);
@@ -3140,6 +3201,7 @@ es1371_init(const device_t *info)
     dev->dac_clock[0] = sound_source_get_pos_ptr(dev->src_dac[0]);
     dev->dac_clock[1] = sound_source_get_pos_ptr(dev->src_dac[1]);
     sound_set_cd_audio_filter(es1371_filter_cd_audio, dev);
+    dev->line_mon = sound_line_monitor_add(es1371_line_gain, dev);
 
     dev->gameport = gameport_add(&gameport_pnp_device);
     gameport_remap(dev->gameport, 0x200);
@@ -3181,6 +3243,7 @@ es137x_close(void *priv)
     es137x_adc_input(dev, 0);
     sound_source_remove(dev->src_dac[0]);
     sound_source_remove(dev->src_dac[1]);
+    sound_line_monitor_remove(dev->line_mon);
 
     free(dev);
 }

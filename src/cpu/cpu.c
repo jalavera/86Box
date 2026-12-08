@@ -281,6 +281,8 @@ int is_gxm;
 gxm_t gxm;
 int hasfpu;
 
+int fpu_irq = 13;
+
 int timing_rr;
 int timing_mr;
 int timing_mrl;
@@ -546,7 +548,8 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     if (machine_s->init == machine_pc9801vx_init) {
         const device_t *cfg_device = machine_get_device(machine);
         const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
-        if (cpu_s->cpu_type == CPU_286) {
+        if (cpu_s->cpu_type <= CPU_286) {
+            /* The V30 in the 8086-class socket and the 80286 both run at 8 or 10 MHz on this board. */
             if ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0)
                 return 0;
         } else {
@@ -734,6 +737,8 @@ cpu_set(void)
 {
     if (cpu_f == NULL)
         return;
+
+    fpu_irq = machine_has_bus(machine, MACHINE_BUS_CBUS) ? 8 : 13;
 
     cpu_inited = 1;
     cpu_lapic_reset_all();
@@ -5464,7 +5469,7 @@ cpu_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
     if (addr == 0xf0) {
         /* Writes to F0 clear FPU error and deassert the interrupt. */
         if (is286) {
-            picintc(1 << 13);
+            picintc(1 << fpu_irq);
             /* The board's IGNNE# latch: set only while FERR# is up, which
                clears it as it goes down (x87_ferr_clear) */
             if (fpu_ferr)

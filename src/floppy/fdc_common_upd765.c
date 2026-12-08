@@ -749,6 +749,9 @@ fdc_get_bit_rate(fdc_t *fdc)
 int
 fdc_get_bitcell_period(fdc_t *fdc)
 {
+    if (!fdc->mfm && (fdc->bit_rate > 1))
+        return (2000000 / (fdc->bit_rate / 2));
+
     return fdc->bitcell_period;
 }
 
@@ -2964,7 +2967,8 @@ void
 fdc_headercrcerror(fdc_t *fdc)
 {
     fdc_log("FDC error: Header CRC error\n");
-    fdc_error(fdc, 0x20, 0);
+    /* READ ID also sets No Data when the controller finds no valid ID. */
+    fdc_error(fdc, ((fdc->processed_cmd & 0x1f) == 0x0a) ? 0x24 : 0x20, 0);
 }
 
 void
@@ -3754,7 +3758,7 @@ const device_t fdc_at_actlow_device = {
 
 const device_t fdc_at_smc_661_device = {
     .name          = "PC/AT FDC (SM(s)C FDC37C66x)",
-    .internal_name = "fdc_at_smc",
+    .internal_name = "fdc_at_smc_661",
     .flags         = DEVICE_ISA,
     .local         = FDC_FLAG_AT | FDC_FLAG_SUPERIO | FDC_FLAG_SMC661,
     .init          = fdc_init,
@@ -3838,7 +3842,7 @@ const device_t fdc_at_nsc_ignore_densel_device = {
 
 const device_t fdc_at_nsc_pc87310_device = {
     .name          = "PC/AT FDC (NSC PC8731x)",
-    .internal_name = "fdc_at_nsc",
+    .internal_name = "fdc_at_nsc_pc87310",
     .flags         = DEVICE_ISA,
     .local         = FDC_FLAG_AT | FDC_FLAG_MORE_TRACKS | FDC_FLAG_NSC | FDC_FLAG_NO_TDR,
     .init          = fdc_init,

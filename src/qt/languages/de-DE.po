@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
-"PO-Revision-Date: 2026-11-16 18:42+0000\n"
-"Last-Translator: Alexander Babikov <lemondrops358@gmail.com>\n"
+"PO-Revision-Date: 2026-12-07 11:17+0000\n"
+"Last-Translator: Mika Zhang <3404433734@qq.com>\n"
 "Language-Team: German <https://weblate.86box.net/projects/86box/86box/de/>\n"
 "Language: de-DE\n"
 "MIME-Version: 1.0\n"
@@ -96,32 +96,8 @@ msgstr "&Fensterskalierungsfaktor"
 msgid "&0.5x"
 msgstr "&0,5x"
 
-msgid "&1x"
-msgstr "&1x"
-
 msgid "1.&5x"
 msgstr "1,&5x"
-
-msgid "&2x"
-msgstr "&2x"
-
-msgid "&3x"
-msgstr "&3x"
-
-msgid "&4x"
-msgstr "&4x"
-
-msgid "&5x"
-msgstr "&5x"
-
-msgid "&6x"
-msgstr "&6x"
-
-msgid "&7x"
-msgstr "&7x"
-
-msgid "&8x"
-msgstr "&8x"
 
 msgid "Fi&lter method"
 msgstr "Filterungsmet&hode"
@@ -225,6 +201,21 @@ msgstr ""
 msgid "The channel TV tuners receive the video input on, as an RF modulator of the standard's region would output it, when no TV stations are set up."
 msgstr ""
 
+msgid "Aspect ratio:"
+msgstr ""
+
+msgid "How pictures from images, video files and streams are fitted into the 4:3 video frame."
+msgstr ""
+
+msgid "Letterbox"
+msgstr ""
+
+msgid "Stretch to 4:3"
+msgstr ""
+
+msgid "Stretch to 16:9 with letterbox"
+msgstr ""
+
 msgid "Image file:"
 msgstr ""
 
@@ -253,7 +244,7 @@ msgid "Raw YUYV file"
 msgstr ""
 
 msgid "NTSC-Japan (NTSC-M-JP)"
-msgstr ""
+msgstr "NTSC-Japan (NTSC-M-JP)"
 
 msgid "%1 (%L2 fields/s)"
 msgstr ""
@@ -271,6 +262,9 @@ msgid "Video files"
 msgstr ""
 
 msgid "Channel %1"
+msgstr ""
+
+msgid "Cable %1"
 msgstr ""
 
 msgid "TV Stations"
@@ -301,6 +295,9 @@ msgid "Select video file"
 msgstr ""
 
 msgid "Two stations are on %1. Give each station its own channel."
+msgstr ""
+
+msgid "%1 and %2 are on the same frequency. Give each station its own frequency."
 msgstr ""
 
 msgid "The station on %1 has nothing to broadcast. Choose its file, stream or image."
@@ -666,6 +663,15 @@ msgstr "Voodoo:"
 msgid "Keyboard:"
 msgstr "Tastatur:"
 
+msgid "Key repeat:"
+msgstr ""
+
+msgid "Whether held keys repeat as the emulated keyboard repeats them, on emulated time, or as the host's key repeat sends them."
+msgstr ""
+
+msgid "Emulated keyboard"
+msgstr ""
+
 msgid "Keyboard"
 msgstr "Tastatur"
 
@@ -777,7 +783,7 @@ msgstr ""
 msgid "Audio or video file"
 msgstr ""
 
-msgid "Stream URL (http://, https://, rtp://...)"
+msgid "Stream URL (http://, https://, rtp://…)"
 msgstr ""
 
 msgid "Audio of the video input set in the display settings"
@@ -1305,8 +1311,14 @@ msgstr "Andere Geräte"
 msgid "Click to capture mouse"
 msgstr "Klicken zum Einfangen des Mauszeigers"
 
+msgid "Click to capture input"
+msgstr ""
+
 msgid "Press %1 to release mouse"
 msgstr "Drücke %1 zur Mausfreigabe"
+
+msgid "Press %1 to release input"
+msgstr ""
 
 msgid "Press %1 or middle button to release mouse"
 msgstr "Drücke %1 oder die mittlere Maustaste zur Mausfreigabe"
@@ -1809,13 +1821,13 @@ msgid "Cassette images"
 msgstr "Kassettenabbilder"
 
 msgid "Cartridge %1: %2"
-msgstr "Cartridge %1: %2"
+msgstr "Steckmodul %1: %2"
 
 msgid "Car&tridge %1: %2"
-msgstr "Car&tridge %1: %2"
+msgstr "Ste&ckmodul %1: %2"
 
 msgid "Cartridge images"
-msgstr "Cartridgeabbilder"
+msgstr "Steckmodulabbilder"
 
 msgid "Resume execution"
 msgstr "Fortsetzen"
@@ -2668,7 +2680,7 @@ msgid "PS/55 Keyboard"
 msgstr "PS/55-Tastatur"
 
 msgid "USB Keyboard"
-msgstr ""
+msgstr "USB-Tastatur"
 
 msgid "Keys"
 msgstr "Tasten"
@@ -2701,13 +2713,13 @@ msgid "PS/2 QuickPort Mouse"
 msgstr "PS/2-QuickPort-Maus"
 
 msgid "USB Mouse"
-msgstr ""
+msgstr "USB-Maus"
 
 msgid "3M MicroTouch (Serial)"
 msgstr "3M MicroTouch (Seriell)"
 
 msgid "USB Tablet"
-msgstr ""
+msgstr "USB-Tablet"
 
 msgid "Default Baud rate"
 msgstr "Standard-Baudrate"
@@ -2734,7 +2746,7 @@ msgid "System MIDI"
 msgstr "System MIDI"
 
 msgid "USB Speaker"
-msgstr ""
+msgstr "USB-Systemlautsprecher"
 
 msgid "MIDI Input Device"
 msgstr "MIDI-Eingabegerät"
@@ -3613,7 +3625,7 @@ msgid "Run custom command in terminal"
 msgstr "Benutzerdefinierten Befehl im Terminal ausführen"
 
 msgid "Virtual Console"
-msgstr "Virtual Console"
+msgstr "Virtuelle Konsole"
 
 msgid "E&ject %1"
 msgstr "%1 a&uswerfen"
@@ -3621,9 +3633,8 @@ msgstr "%1 a&uswerfen"
 msgid "&Unmute"
 msgstr "&Ton einschalten"
 
-#, fuzzy
 msgid "Exact 80-bit FPU arithmetic (SoftFloat)"
-msgstr "Softfloat-FPU"
+msgstr "Exakte 80-Bit-FPU-Arithmetik (SoftFloat)"
 
 msgid "[Generic] RAM Disk (max. speed)"
 msgstr "[Generisch] RAM-Disk (maximale Geschwindigkeit)"
@@ -4136,7 +4147,7 @@ msgid "Allow Flash BIOS Updates"
 msgstr "Flash-BIOS-Updates zulassen"
 
 msgid "Slot #"
-msgstr "Platz Nr."
+msgstr "Steckplatz #"
 
 msgid "Parallel Port"
 msgstr "Parallelanschluss"
@@ -5012,12 +5023,6 @@ msgstr ""
 msgid "None (blank)"
 msgstr ""
 
-msgid "FAT16"
-msgstr ""
-
-msgid "FAT32"
-msgstr ""
-
 msgid "Format:"
 msgstr ""
 
@@ -5828,7 +5833,7 @@ msgstr ""
 msgid "16-bit recording daughter card"
 msgstr ""
 
-msgid "IBM 5272 colour"
+msgid "IBM 5272 color"
 msgstr ""
 
 msgid "IBM 5151 monochrome"
@@ -6030,4 +6035,19 @@ msgid "A00 (Japanese)"
 msgstr ""
 
 msgid "A02 (European)"
+msgstr ""
+
+msgid "FM radio"
+msgstr ""
+
+msgid "Odd raster brightness (200-line mode)"
+msgstr ""
+
+msgid "Linear interpolation (200-line graphics)"
+msgstr ""
+
+msgid "0% (black)"
+msgstr ""
+
+msgid "OpenAL Soft on %1"
 msgstr ""
