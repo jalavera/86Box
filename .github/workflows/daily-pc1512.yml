@@ -8,7 +8,7 @@ on:
     paths:
       - .github/workflows/daily-pc1512.yml
   schedule:
-    # Daily lightweight check; the build gate below runs every 72 hours.
+    # Daily lightweight check; the build gate below runs every 7 days.
     # 03:17 UTC avoids the top of the hour and is a relatively quiet period.
     - cron: "17 3 * * *"
 
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   schedule-gate:
-    name: Check three-day build interval
+    name: Check seven-day build interval
     runs-on: ubuntu-latest
     outputs:
       run_build: ${{ steps.gate.outputs.run_build }}
@@ -33,12 +33,12 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != "schedule" ]]; then
             run_build=true
           else
-            # Anchor the cadence on 2026-11-20: builds then repeat every 72 hours.
+            # Anchor the cadence on 2026-11-20: builds then repeat every 7 days.
             today=$(date -u +%F)
             today_epoch=$(date -u -d "$today" +%s)
             anchor_epoch=$(date -u -d "2026-11-20" +%s)
             days=$(( (today_epoch - anchor_epoch) / 86400 ))
-            if (( days >= 0 && days % 3 == 0 )); then
+            if (( days >= 0 && days % 7 == 0 )); then
               run_build=true
             else
               run_build=false
@@ -103,7 +103,7 @@ jobs:
         id: metadata
         shell: bash
         run: |
-          official_build=$(curl -fsSL https://ci.86box.net/job/86Box/lastSuccessfulBuild/buildNumber | tr -d '\\r\\n')
+          official_build=$(curl -fsSL https://ci.86box.net/job/86Box/lastSuccessfulBuild/buildNumber | tr -d '\r\n')
           if [[ ! "$official_build" =~ ^[0-9]+$ ]]; then
             echo "Invalid official Jenkins build number: $official_build" >&2
             exit 1
