@@ -2326,7 +2326,8 @@ const device_t st506_xt_xebec_device = {
     .available     = xebec_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "IBM/Xebec"
 };
 
 const device_t st506_xt_wdxt_gen_device = {
@@ -2340,7 +2341,8 @@ const device_t st506_xt_wdxt_gen_device = {
     .available     = wdxt_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "WDXT-GEN"
 };
 
 const device_t st506_xt_dtc5150x_device = {
@@ -2354,7 +2356,8 @@ const device_t st506_xt_dtc5150x_device = {
     .available     = dtc5150x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = dtc_config
+    .config        = dtc_config,
+    .short_name    = "DTC 5150X"
 };
 
 const device_t st506_xt_st11_m_device = {
@@ -2368,7 +2371,8 @@ const device_t st506_xt_st11_m_device = {
     .available     = st11_m_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = st11_config
+    .config        = st11_config,
+    .short_name    = "ST-11M"
 };
 
 const device_t st506_xt_st11_r_device = {
@@ -2382,7 +2386,8 @@ const device_t st506_xt_st11_r_device = {
     .available     = st11_r_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = st11_config
+    .config        = st11_config,
+    .short_name    = "ST-11R"
 };
 
 const device_t st506_xt_wd1002a_wx1_device = {
@@ -2396,7 +2401,8 @@ const device_t st506_xt_wd1002a_wx1_device = {
     .available     = wd1002a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_config
+    .config        = wd_config,
+    .short_name    = "WD1002A-WX1"
 };
 
 const device_t st506_xt_wd1002a_wx1_nobios_device = {
@@ -2410,7 +2416,8 @@ const device_t st506_xt_wd1002a_wx1_nobios_device = {
     .available     = wd1002a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_nobios_config
+    .config        = wd_nobios_config,
+    .short_name    = "WD1002A-WX1"
 };
 
 const device_t st506_xt_wd1002a_27x_device = {
@@ -2424,7 +2431,8 @@ const device_t st506_xt_wd1002a_27x_device = {
     .available     = wd1002a_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_rll_config
+    .config        = wd_rll_config,
+    .short_name    = "WD1002A-27X"
 };
 
 const device_t st506_xt_wd1004a_wx1_device = {
@@ -2438,7 +2446,8 @@ const device_t st506_xt_wd1004a_wx1_device = {
     .available     = wd1004a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd1004a_config
+    .config        = wd1004a_config,
+    .short_name    = "WD1004A-WX1"
 };
 
 const device_t st506_xt_wd1004_27x_device = {
@@ -2452,7 +2461,8 @@ const device_t st506_xt_wd1004_27x_device = {
     .available     = wd1004_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd1004_rll_config
+    .config        = wd1004_rll_config,
+    .short_name    = "WD1004-27X"
 };
 
 const device_t st506_xt_wd1004a_27x_device = {
@@ -2466,7 +2476,8 @@ const device_t st506_xt_wd1004a_27x_device = {
     .available     = wd1004a_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_rll_config
+    .config        = wd_rll_config,
+    .short_name    = "WD1004a-27X"
 };
 
 const device_t st506_xt_victor_v86p_device = {
@@ -2480,7 +2491,8 @@ const device_t st506_xt_victor_v86p_device = {
     .available     = victor_v86p_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Victor V86P"
 };
 
 const device_t st506_xt_toshiba_t1200_device = {
@@ -2494,5 +2506,6 @@ const device_t st506_xt_toshiba_t1200_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Toshiba T1200"
 };

@@ -177,6 +177,34 @@ egc_prewrite_rop(void)
         CHECK(v.egc.pat[i] == reverse_bytes(old_d[i]));
 }
 static void
+egc_pattern_capture_between_rows(void)
+{
+    egc_setup();
+    pc98_video_out16(&v, 0x4ac, 0x0080); /* Start eight pixels into the word. */
+    pc98_video_out16(&v, 0x4ae, 18);     /* Draw 19 pixels per row. */
+
+    for (unsigned row = 0; row < 2; row++) {
+        const unsigned off = 1 + row * 40;
+        const uint16_t pattern = row ? 0x5555 : 0xaaaa;
+        v.gvram[0][0][0] = pattern;
+        v.gvram[0][0][off] = 0x1111;
+        v.gvram[0][0][off + 1] = 0x1111;
+
+        pc98_video_out16(&v, 0x4a4, 0x0acc); /* Capture P; preserve D. */
+        pc98_gvram_write16(&v, 0, 0, 0, 0xffff);
+        pc98_video_out16(&v, 0x4a4, 0x0caa); /* Draw P with the CPU shifter active. */
+        pc98_gvram_write16(&v, 0, off, 0, 0xffff);
+        pc98_gvram_write16(&v, 0, off + 1, 0, 0xffff);
+
+        CHECK(v.gvram[0][0][0] == pattern);
+        CHECK(v.gvram[0][0][off] == (uint16_t) (0x0011 | (pattern & 0xff00)));
+        CHECK(v.gvram[0][0][off + 1] == (uint16_t) (0x1000 | (pattern & 0x07ff)));
+        CHECK(v.egc.first && v.egc.count == 19);
+    }
+    pc98_video_destroy(&v);
+}
+
+static void
 egc_rop_with_shifted_read_pattern(void)
 {
     egc_setup();
@@ -546,11 +574,13 @@ rendering_characterization(void)
     /* Snapshots of the pre-refactor renderer with complete FIGS parameters.
      * 480 cases: five primitives, eight directions, four RMW modes, three
      * character zooms. These preserve existing geometry, not certify hardware.
-     * Hashes include the whole VRAM, final EAD/mask/direction and write count. */
+     * Hashes include the whole VRAM, final EAD/mask/direction and write count.
+     * The GCHRD snapshot was retaken once its rows were aligned and drawn
+     * from RA15; graphics_character_geometry checks that picture directly. */
     const uint64_t expected[] = {
         UINT64_C(0xdb749d3f831dc543), UINT64_C(0x5ed936d4dfdfeee9),
         UINT64_C(0xddd9ca32d6efb672), UINT64_C(0x2e4d8ec247bc5cbe),
-        UINT64_C(0x6f2d5287bc2a7be7)
+        UINT64_C(0xd1c9e4aabd76b0ad)
     };
     const unsigned types[] = { 0, 1, 4, 8, 2 };
     const uint64_t prime   = UINT64_C(1099511628211);
@@ -586,6 +616,58 @@ rendering_characterization(void)
                     matrix = (matrix ^ f.writes) * prime;
                 }
         CHECK(matrix == expected[kind]);
+    }
+}
+
+/* GCHRD draws RA15 first and keeps every row aligned (the core draws odd
+ * rows backwards). Compare whole areas with a coordinate model: dots advance
+ * by dx, rows by (rx, ry), and each pattern bit and row repeats zoom times. */
+static void
+graphics_character_geometry(void)
+{
+    static const struct {
+        unsigned type, dir, gchr, dc, x0, y0;
+        int      dx, rx, ry;
+        uint32_t ead;
+        uint16_t mask;
+    } cases[] = {
+        { 0x02, 2, 0, 7, 0, 12, 1, 0, -1, 4 * 40, 0x0001 },
+        { 0x02, 2, 1, 2, 0, 18, 1, 0, -1, 12 * 40, 0x0001 },
+        { 0x12, 2, 0, 7, 0, 12, 1, 1, -1, 4 * 40, 0x0100 },
+        { 0x02, 6, 0, 4, 31, 4, -1, 0, 1, 9 * 40 + 1, 0x0100 },
+    };
+    static const uint8_t glyph[8] = { 0x81, 0x42, 0x24, 0x18, 0x0f, 0x33, 0x55, 0xc1 };
+
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        init_gdc();
+        cmd(&f.g, 0x78, glyph, sizeof(glyph));
+        uint8_t zoom = (uint8_t) cases[c].gchr;
+        cmd(&f.g, 0x46, &zoom, 1);
+        uint32_t ead     = cases[c].y0 * 40 + cases[c].x0 / 16;
+        uint8_t  curs[3] = { (uint8_t) ead, (uint8_t) (ead >> 8),
+                             (uint8_t) ((cases[c].x0 & 15) << 4) };
+        cmd(&f.g, 0x49, curs, sizeof(curs));
+        figs(&f.g, cases[c].type, cases[c].dir, cases[c].dc, 8, 8, 8, 0);
+        cmd(&f.g, 0x68, NULL, 0);
+
+        static uint8_t want[24][64];
+        memset(want, 0, sizeof(want));
+        unsigned z = cases[c].gchr + 1;
+        for (unsigned r = 0; r <= cases[c].dc; r++)
+            for (unsigned zr = 0; zr < z; zr++) {
+                int R  = (int) (r * z + zr);
+                int ox = (int) cases[c].x0 + R * cases[c].rx;
+                int oy = (int) cases[c].y0 + R * cases[c].ry;
+                for (unsigned b = 0; b < 8; b++)
+                    for (unsigned zi = 0; zi < z; zi++)
+                        if (glyph[7 - (r & 7)] & (1u << b))
+                            want[oy][ox + (int) (b * z + zi) * cases[c].dx] = 1;
+            }
+        for (unsigned y = 0; y < 24; y++)
+            for (unsigned x = 0; x < 64; x++)
+                CHECK(((f.ram[y * 40 + x / 16] >> (x & 15)) & 1) == want[y][x]);
+        CHECK(f.g.ead == cases[c].ead && f.g.mask == cases[c].mask);
+        CHECK(f.writes == (cases[c].dc + 1) * 8 * z * z);
     }
 }
 
@@ -669,6 +751,42 @@ digital_palette_lookup(void)
 }
 
 static void
+pegc_palette_isolation(void)
+{
+    pc98_video_init(&v);
+    v.has_pegc = true;
+    pc98_video_out8(&v, 0xae, 0x04);
+    pc98_video_out8(&v, 0x6a, 0x01);
+    pc98_video_out8(&v, 0xa8, 0x0f);
+    pc98_video_out8(&v, 0xae, 0x07);
+
+    pc98_video_out8(&v, 0x6a, 0x21);
+    pc98_video_out8(&v, 0xa8, 0xff);
+    pc98_video_out8(&v, 0xaa, 0x12);
+    pc98_video_out8(&v, 0xac, 0x34);
+    pc98_video_out8(&v, 0xae, 0x56);
+    CHECK(v.pegc_palette[0xff][0] == 0x34);
+    CHECK(v.pegc_palette[0xff][1] == 0x12);
+    CHECK(v.pegc_palette[0xff][2] == 0x56);
+
+    pc98_video_out8(&v, 0x6a, 0x20);
+    CHECK(pc98_video_in8(&v, 0xa8) == 0x0f);
+    CHECK(pc98_video_in8(&v, 0xae) == 0x07);
+    pc98_video_out8(&v, 0x6a, 0x00);
+    CHECK(pc98_video_in8(&v, 0xae) == 0x04);
+    CHECK(pc98_video_digital_color(&v, 0) == 0);
+
+    pc98_video_out8(&v, 0x6a, 0x21);
+    pc98_video_reset(&v);
+    CHECK(!v.pegc_palette_active);
+    CHECK(v.pegc_palette_index == 0);
+    CHECK(v.pegc_palette[0xff][2] == 0);
+    pc98_video_out8(&v, 0x6a, 0x21);
+    CHECK(v.pegc_palette_active);
+    pc98_video_destroy(&v);
+}
+
+static void
 odd_raster_flip_flop(void)
 {
     pc98_video_init(&v);
@@ -683,6 +801,155 @@ odd_raster_flip_flop(void)
     pc98_video_destroy(&v);
 }
 
+static void
+pegc_planar_shifts(void)
+{
+    pc98_video_t v;
+    pc98_video_init(&v);
+    v.has_pegc = true;
+
+    /* A word transfer ignores the fifth bit in both shift registers. */
+    pc98_pegc_mmio_write8(&v, 0x0100u, 1u);
+    pc98_pegc_mmio_write16(&v, 0x0108u, 0x0100u); /* CPU data */
+    pc98_pegc_mmio_write16(&v, 0x010cu, 0xffffu);
+    pc98_pegc_mmio_write16(&v, 0x0110u, 15u);
+    pc98_pegc_mmio_write16(&v, 0x0112u, 0x1010u);
+    pc98_pegc_vram_write16(&v, 0u, 0x0080u);
+    CHECK(v.ext_gvram[0] == 0xffu && v.ext_gvram[1] == 0u);
+    CHECK(v.pegc_remain == 0u);
+
+    /* A dword can select and mask pixels in its upper half. */
+    pc98_pegc_mmio_write32(&v, 0x010cu, 0x00080000u);
+    pc98_pegc_mmio_write16(&v, 0x0110u, 0u);
+    pc98_pegc_mmio_write16(&v, 0x0112u, 0x1411u);
+    pc98_pegc_vram_write32(&v, 0u, 0x00400000u);
+    CHECK(v.ext_gvram[19] == 0u && v.ext_gvram[20] == 0xffu && v.ext_gvram[21] == 0u);
+    CHECK(v.pegc_remain == 0u);
+
+    for (unsigned reverse = 0; reverse < 2; reverse++) {
+        /* Copy the last pixel of a dword in each traversal direction. */
+        for (unsigned i = 0; i < 32u; i++)
+            v.ext_gvram[i] = (uint8_t) (i + 1u);
+        memset(&v.ext_gvram[32], 0, 32u);
+        pc98_pegc_mmio_write16(&v, 0x0108u, 0xa000u | (reverse ? 0x0200u : 0u));
+        pc98_pegc_mmio_write32(&v, 0x010cu, 0xffffffffu);
+        pc98_pegc_mmio_write16(&v, 0x0112u, 0x1f1fu);
+        (void) pc98_pegc_vram_read32(&v, 0u);
+        CHECK(pc98_pegc_mmio_read8(&v, 0x0120u) == 1u);
+        CHECK(pc98_pegc_mmio_read8(&v, 0x019cu) == 32u);
+        pc98_pegc_vram_write32(&v, 4u, 0u);
+        CHECK(v.ext_gvram[32] == (reverse ? 1u : 0u));
+        CHECK(v.ext_gvram[63] == (reverse ? 0u : 32u));
+        CHECK(v.pegc_remain == 0u);
+    }
+
+    pc98_video_destroy(&v);
+}
+
+static void
+pegc_mmio_and_vram(void)
+{
+    pc98_video_t v;
+    pc98_video_init(&v);
+    v.has_pegc = true;
+
+    pc98_video_out8(&v, 0x6a, 0x21);
+    pc98_video_out8(&v, 0x6a, 0x69);
+    pc98_video_out8(&v, 0x6a, 0x83);
+    pc98_video_out8(&v, 0x6a, 0x85);
+    CHECK(v.pegc_palette_active && v.ex_video_ff[0x34] && v.graph_clock_fast);
+
+    pc98_video_ext2_ff_out(&v, 0x0a);
+    CHECK((pc98_video_ext2_ff_in(&v) & 0x03u) == 0x03u);
+    pc98_video_ext2_ff_out(&v, 0x0d);
+    CHECK((pc98_video_ext2_ff_in(&v) & 0x03u) == 0x03u);
+
+    pc98_pegc_mmio_write8(&v, 0x0100u, 0x00u);
+    pc98_pegc_mmio_write8(&v, 0x0004u, 0x03u);
+    pc98_pegc_vram_write32(&v, 0x00000u, 0x12345678u);
+    CHECK(v.ext_gvram[0x18000u] == 0x78u && v.ext_gvram[0x18003u] == 0x12u);
+    CHECK(pc98_pegc_vram_read32(&v, 0x00000u) == 0x12345678u);
+
+    /* Planar mode CPU-source write with pattern ROP */
+    pc98_pegc_mmio_write8(&v, 0x0100u, 0x01u);
+    pc98_pegc_mmio_write8(&v, 0x0104u, 0x00u);
+    pc98_pegc_mmio_write16(&v, 0x0108u, 0x1daau); /* CPU source, RMW, pat1/pal2 */
+    pc98_pegc_mmio_write32(&v, 0x010cu, 0xffffffffu);
+    pc98_pegc_mmio_write16(&v, 0x0110u, 15u);
+    pc98_pegc_mmio_write8(&v, 0x0114u, 0xa5u);
+    pc98_pegc_mmio_write8(&v, 0x0118u, 0x5au);
+    pc98_pegc_vram_write16(&v, 0x00000u, 0x00ffu);
+    CHECK(v.ext_gvram[0] == 0xa5u && v.ext_gvram[7] == 0xa5u);
+    CHECK(v.ext_gvram[8] == 0x5au && v.ext_gvram[15] == 0x5au);
+
+    pc98_video_destroy(&v);
+}
+
+static void
+undocumented_display_ports(void)
+{
+    pc98_video_t v;
+
+    /* Non-PEGC (VX/DA): readback is FFh, 006Eh latches bit 0, 006Ah uses CLOCK-1 & CLOCK-2 AND. */
+    pc98_video_init(&v);
+    v.has_pegc = false;
+    CHECK(pc98_video_in8(&v, 0x0068) == 0xffu);
+    CHECK(pc98_video_in8(&v, 0x006a) == 0xffu);
+    CHECK(pc98_video_in8(&v, 0x006c) == 0xffu);
+    CHECK(pc98_video_in8(&v, 0x006e) == 0xffu);
+    CHECK(pc98_video_in8(&v, 0x00a7) == 0xffu);
+    CHECK(pc98_video_in8(&v, 0x09a2) == 0xffu);
+
+    pc98_video_out8(&v, 0x006e, 0x05u);
+    CHECK(v.mon_freq_6e == 0x01u);
+
+    pc98_video_out8(&v, 0x006a, 0x82u);
+    pc98_video_out8(&v, 0x006a, 0x84u);
+    CHECK(!v.graph_clock_fast);
+    pc98_video_out8(&v, 0x006a, 0x85u);
+    CHECK(!v.graph_clock_fast);
+    pc98_video_out8(&v, 0x006a, 0x83u);
+    CHECK(v.graph_clock_fast);
+    pc98_video_out8(&v, 0x006a, 0x82u);
+    CHECK(!v.graph_clock_fast);
+    pc98_video_destroy(&v);
+
+    /* PEGC (Ap2/BX4/Xe10): 0068h/006Ah/006Ch/006Eh/00A7h/09A2h read-back & CLOCK-1/2 AND. */
+    pc98_video_init(&v);
+    v.has_pegc = true;
+    pc98_video_out8(&v, 0x006a, 0x85u);
+    CHECK(!v.graph_clock_fast);
+    pc98_video_out8(&v, 0x006a, 0x83u);
+    CHECK(v.graph_clock_fast);
+    pc98_video_out8(&v, 0x006a, 0x84u);
+    CHECK(!v.graph_clock_fast);
+
+    pc98_video_out8(&v, 0x0068, 0x09u);
+    pc98_video_out8(&v, 0x0068, 0x0bu);
+    pc98_video_out8(&v, 0x0068, 0x01u);
+    CHECK((pc98_video_in8(&v, 0x0068) & 0xc1u) == 0xc1u);
+
+    CHECK((pc98_video_in8(&v, 0x006a) & 0x01u) == 0x01u);
+    pc98_video_out8(&v, 0x006e, 0x03u);
+    pc98_video_out8(&v, 0x006e, 0x1fu);
+    CHECK(pc98_video_in8(&v, 0x006a) == 0x10u);
+
+    pc98_video_out8(&v, 0x006c, 0x3au);
+    CHECK(pc98_video_in8(&v, 0x006c) == 0x3au);
+
+    pc98_video_out8(&v, 0x006e, 0x03u);
+    pc98_video_out8(&v, 0x006e, 0x17u);
+    pc98_video_out8(&v, 0x006e, 0x12u);
+    CHECK(pc98_video_in8(&v, 0x006e) == 0x91u);
+
+    pc98_video_out8(&v, 0x00a7, 0x05u);
+    CHECK(pc98_video_in8(&v, 0x00a7) == 0x05u);
+
+    pc98_video_out8(&v, 0x09a2, 0xffu);
+    CHECK(pc98_video_in8(&v, 0x09a2) == 0xc0u);
+    pc98_video_destroy(&v);
+}
+
 int
 main(void)
 {
@@ -694,6 +961,7 @@ main(void)
     egc_capture();
     egc_use_captured_pattern();
     egc_prewrite_rop();
+    egc_pattern_capture_between_rows();
     egc_rop_with_shifted_read_pattern();
     egc_read_and_byte_latches();
     rop_truth_table();
@@ -705,13 +973,18 @@ main(void)
     long_parameter_stream();
     rectangle_character_and_empty_work();
     rendering_characterization();
+    graphics_character_geometry();
     display_bus_arbitration();
     bus_chunk_invariance_and_reset();
     character_row_preparation();
     dma_blanking_windows();
     external_memory_ownership();
     digital_palette_lookup();
+    pegc_palette_isolation();
     odd_raster_flip_flop();
+    pegc_mmio_and_vram();
+    pegc_planar_shifts();
+    undocumented_display_ports();
     printf("PC-98 graphics: %u checks, %u failures\n", checks, failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
