@@ -1,15 +1,16 @@
 name: PC1512 daily builds
 
 on:
-  # Manual run: Actions > PC1512 daily builds > Run workflow
+  # Manual runs build by default; publishing requires explicitly enabling the input.
   workflow_dispatch:
-  push:
-    branches: [master]
-    paths:
-      - .github/workflows/daily-pc1512.yml
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release (otherwise build artifacts only)"
+        required: false
+        default: false
+        type: boolean
   schedule:
-    # Daily lightweight check; the build gate below runs every 7 days.
-    # 03:17 UTC avoids the top of the hour and is a relatively quiet period.
+    # Check daily; publish only after at least 168 hours since the latest release.
     - cron: "17 3 * * *"
 
 permissions:
@@ -25,26 +26,47 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_build: ${{ steps.gate.outputs.run_build }}
+      publish_release: ${{ steps.gate.outputs.publish_release }}
     steps:
-      - name: Decide whether to build
+      - name: Decide whether to build or publish
         id: gate
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" != "schedule" ]]; then
-            run_build=true
-          else
-            # Anchor the cadence on 2026-11-20: builds then repeat every 7 days.
-            today=$(date -u +%F)
-            today_epoch=$(date -u -d "$today" +%s)
-            anchor_epoch=$(date -u -d "2026-11-20" +%s)
-            days=$(( (today_epoch - anchor_epoch) / 86400 ))
-            if (( days >= 0 && days % 7 == 0 )); then
+          run_build=false
+          publish_release=false
+
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            # Use the latest published, non-draft, non-prerelease GitHub Release
+            # as the reference. This enforces a real minimum interval of 168 hours.
+            latest_release=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.published_at' 2>/dev/null || true)
+            if [[ -z "$latest_release" ]]; then
+              echo "No previous published release found; allowing the first build."
               run_build=true
+              publish_release=true
             else
-              run_build=false
+              latest_epoch=$(date -u -d "$latest_release" +%s)
+              now_epoch=$(date -u +%s)
+              elapsed_seconds=$(( now_epoch - latest_epoch ))
+              echo "Latest release: $latest_release"
+              echo "Elapsed since latest release: $(( elapsed_seconds / 3600 )) hours"
+              if (( elapsed_seconds >= 604800 )); then
+                run_build=true
+                publish_release=true
+              fi
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            # Manual runs may build, but never publish unless explicitly requested.
+            run_build=true
+            if [[ "$MANUAL_PUBLISH_RELEASE" == "true" ]]; then
+              publish_release=true
             fi
           fi
+
           echo "run_build=$run_build" >> "$GITHUB_OUTPUT"
+          echo "publish_release=$publish_release" >> "$GITHUB_OUTPUT"
 
   sync:
     name: Update private branch from upstream
@@ -55,6 +77,7 @@ jobs:
       sha: ${{ steps.push.outputs.sha }}
       official_build: ${{ steps.metadata.outputs.official_build }}
       release_date: ${{ steps.metadata.outputs.release_date }}
+      publish_release: ${{ needs.schedule-gate.outputs.publish_release }}
     steps:
       - name: Checkout private branch
         uses: actions/checkout@v4
@@ -213,6 +236,7 @@ jobs:
           retention-days: 7
 
       - name: Publish binary to daily GitHub Release
+        if: needs.sync.outputs.publish_release == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
