@@ -1,12 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Philips FI1216 MK2 (1997-03-13) and FM1236 (1997-02-03) tuner modules.
+/* Philips FI1216 MK2 (1997-03-13), FM1236 (1997-02-03) and FI1236 MK2 tuner modules.
  * The guest programs the PLL over I2C. The VM's virtual TV stations (tv_station.h)
  * broadcast in the RF system of the VM's video standard; with none set up the VM
  * video input is the one station, on the RF channel set in the VM's video input
  * settings (video_input_rf_channel). The tuner receives the station nearest its
  * PLL frequency and switches its card's video input consumer to it.
- * The FI1216 receives B/G/H and the FM1236 M/N. The Bt8xx boards' generic tuner
- * (PHILIPS_TUNER_AUTO) stands for the region's model and receives every system.
+ * The FI1216 receives B/G/H and the FM1236 M/N. The FI1236 MK2 (1996-03-19)
+ * receives M/N with the FM1236's TV programming: the same address byte, divider
+ * (N = 16 * (fRF + fIF), picture IF 45.75 MHz), control byte, band ports P7, P5
+ * and P4 and status byte (FI1236MK2 datasheet, pp. 2, 12-14). It has no FM
+ * radio and no power-down port: P0-P2 are plain outputs, read back as I0-I2.
+ * The Bt8xx boards' generic tuner (PHILIPS_TUNER_AUTO) stands for the region's
+ * model and receives every system.
  * The FM1236 also receives FM radio (port P2 set, low band, 10.7 MHz IF): the
  * VM's virtual FM stations (fm_radio.h). So does the generic tuner when its card
  * fits an FM model (the Bt8xx boards: their tuner ID strap or EEPROM names one). In FM mode the ADC reads the field
@@ -110,6 +115,7 @@ philips_tuner_receives(const philips_tuner_t *tuner, const philips_tuner_station
         case PHILIPS_TUNER_FI1216:
             return station->system == TUNER_SYSTEM_BG;
         case PHILIPS_TUNER_FM1236:
+        case PHILIPS_TUNER_FI1236:
             return station->system == TUNER_SYSTEM_MN;
         default:
             return true;
@@ -117,7 +123,7 @@ philips_tuner_receives(const philips_tuner_t *tuner, const philips_tuner_station
 }
 
 /* Picture IF: 45.75 MHz for M/N (58.75 MHz on Japanese tuners), 38.9 MHz in
-   Europe, 33.95 MHz for L'. The FM1236 keeps its US IF in Japan. */
+   Europe, 33.95 MHz for L'. The FM1236 and FI1236 keep their US IF in Japan. */
 static int
 philips_tuner_picture_if(const philips_tuner_t *tuner, const philips_tuner_station_t *station)
 {
@@ -153,21 +159,29 @@ philips_tuner_band_receives(unsigned band, const philips_tuner_station_t *statio
     }
 }
 
-/* The FI1216/FM1236 band outputs are P7, P5 and P4. */
+/* The FI1216/FM1236/FI1236 band outputs are P7, P5 and P4. */
 static unsigned
 philips_tuner_band(const philips_tuner_t *tuner)
 {
     return tuner->ports & 0xb0;
 }
 
+/* FM radio IF. */
+#define TUNER_FM_IF_HZ 10700000
+
+/* FM mode: port P2 set. The generic tuner also stands for the multi-standard
+   FI1216MF ("Philips SECAM" in the Bt8xx drivers' tuner tables), whose P0-P2
+   pick the sound system and keep P2 set for TV too (BtWDM: A5h on SECAM-D).
+   Its radio is told apart by the 50 kHz step the drivers tune FM with (CB
+   88h: BtWDM, bttv, averapi.dll; 8Ch: Pinnacle), where they tune TV with
+   62.5 kHz (8Eh/CEh). */
 static bool
 philips_tuner_radio(const philips_tuner_t *tuner)
 {
-    return tuner->radio_rx && (tuner->ports & 0x04);
+    if (!tuner->radio_rx || !(tuner->ports & 0x04))
+        return false;
+    return (tuner->model != PHILIPS_TUNER_AUTO) || !(tuner->control & 0x02);
 }
-
-/* FM radio IF. */
-#define TUNER_FM_IF_HZ 10700000
 
 static int
 philips_tuner_step(const philips_tuner_t *tuner)
@@ -226,8 +240,10 @@ philips_tuner_radio_receiver(const philips_tuner_t *tuner)
 }
 
 /* The station the tuner is tuned to: on its band, the nearest within
-   125 kHz of the PLL's picture frequency. -1 for none. Called with the
-   station lock held. */
+   250 kHz of the PLL's picture frequency, the picture still coming through
+   the IF filter where the AFC output has saturated. Drivers' IFs differ
+   from the datasheets' by that much (BtWDM: 38.75 MHz for the Philips
+   SECAM tuner). -1 for none. Called with the station lock held. */
 static int
 philips_tuner_find(const philips_tuner_t *tuner, int *offset)
 {
@@ -247,7 +263,7 @@ philips_tuner_find(const philips_tuner_t *tuner, int *offset)
         if (!station.picture_hz || !philips_tuner_band_receives(philips_tuner_band(tuner), &station))
             continue;
         const int64_t d = received - (int64_t) station.picture_hz;
-        if (d < -125000 || d > 125000)
+        if (d < -250000 || d > 250000)
             continue;
         if (best < 0 || llabs(d) < llabs(best_d)) {
             best   = i;
@@ -322,9 +338,11 @@ philips_tuner_read(UNUSED(void *bus), UNUSED(uint8_t addr), void *priv)
         tv_station_lock();
         int       offset  = 0;
         const int station = philips_tuner_find(tuner, &offset);
-        if (station >= 0 && video_input_source_has_signal(tv_station_source(station)))
+        if (station >= 0 && video_input_source_has_signal(tv_station_source(station))) {
             /* Five AFC steps, centered at code 2. */
-            status |= (offset + 156250) / 62500;
+            const int afc = (offset + 156250) / 62500;
+            status |= afc < 0 ? 0 : afc > 4 ? 4 : afc;
+        }
         tv_station_unlock();
     }
     return status;

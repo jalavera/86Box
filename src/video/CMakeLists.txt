@@ -23,6 +23,7 @@ add_library(vid OBJECT
     vid_video_input.c
     vid_video_input_native.c
     vid_bt848.c
+    vid_bt829.c
     vid_capture.c
     vid_philips_tuner.c
     vid_tv_station.c
@@ -31,6 +32,8 @@ add_library(vid OBJECT
     vid_vpx3225d_i2c.c
     vid_msp3405d.c
     vid_msp3405d_i2c.c
+    vid_tda9850.c
+    vid_ati_impactv2.c
 
     # PowerVR PCX1/PCX2 add-on
     vid_powervr_pcx.c
@@ -102,10 +105,11 @@ add_library(vid OBJECT
     vid_hercules_incolor.c
 
     # Other early CGA-era cards
+    vid_vaxmate.c
+    vid_mindset.c
     vid_3270pc.c
     vid_genius.c
     vid_sigma.c
-    vid_vaxmate.c
 
     # PGC / IM1024 / WY700 high-resolution
     vid_pgc.c
@@ -114,6 +118,7 @@ add_library(vid OBJECT
     vid_upd7220.c
     vid_pc98_core.c
     vid_pc98.c
+    vid_ga1280a.c
     vid_pc98_wab.c
     vid_wy700.c
 
@@ -161,6 +166,9 @@ add_library(vid OBJECT
     vid_ati_rage128_mpeg.c
     vid_ati_rage128_i2c.c
     vid_ati_rage128_bm.c
+    vid_ati_rage128_cap.c
+    vid_ati_rage128_aiw.c
+    vid_ati_rage128_mpp.c
     vid_ati_rage128_raster.c
     vid_ati_rage128_mem.c
     vid_ati_rage128_jit.c
@@ -267,6 +275,9 @@ if(ENABLE_RAGE128_LOG)
         vid_ati_rage128_mpeg.c
         vid_ati_rage128_i2c.c
         vid_ati_rage128_bm.c
+        vid_ati_rage128_cap.c
+        vid_ati_rage128_aiw.c
+        vid_ati_rage128_mpp.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c
@@ -294,6 +305,9 @@ if(NOT MSVC)
         vid_ati_rage128_mpeg.c
         vid_ati_rage128_i2c.c
         vid_ati_rage128_bm.c
+        vid_ati_rage128_cap.c
+        vid_ati_rage128_aiw.c
+        vid_ati_rage128_mpp.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c

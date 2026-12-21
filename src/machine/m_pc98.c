@@ -8,6 +8,7 @@
  * and the PIT lives on odd ports while the display/GRCG registers occupy the
  * even ports in the same 70h-7fh window.
  */
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -134,16 +135,6 @@
 /* 86Box CPU core: 80286 software reset that leaves RAM and devices alone. */
 extern void softresetx86(void);
 
-/* Start with a small keyboard FIFO and grow it if the guest stops draining
- * the USART. Dropping a queued break byte would leave that guest key held. */
-#define PC98_KBD_FIFO_INITIAL 64u
-#define PC98_KBD_BAUD         19200u
-#define PC98_KBD_FRAME_BITS   11u /* start + 8 data + parity + stop */
-#define PC98_KBD_BYTE_US      (PC98_KBD_FRAME_BITS * 1000000.0 / PC98_KBD_BAUD)
-#define PC98_KBD_TICKS(ms)    (((ms) * PC98_KBD_BAUD + PC98_KBD_FRAME_BITS * 1000u - 1) / (PC98_KBD_FRAME_BITS * 1000u))
-#define PC98_KBD_FIRST_REPEAT PC98_KBD_TICKS(500u)
-#define PC98_KBD_REPEAT       PC98_KBD_TICKS(60u)
-
 /* NEC uPD4990A-compatible serial RTC as wired in PC-9801VM/VX-class
  * systems.  Port 20h supplies C0/C1/C2, STB, CLK and DATA IN; DATA OUT
  * appears on system PPI port B bit 0.  CS and OE are tied active. */
@@ -154,7 +145,8 @@ typedef struct pc98_rtc_t {
     uint8_t clk;
     uint8_t data_in;
     uint8_t data_out;
-    uint8_t shift[7];
+    uint8_t  shift[7];
+    uint64_t tp_period_ns; /* timing pulse period, 0 = none */
 } pc98_rtc_t;
 
 /* Battery-backed clock in the machine's NVR file: the chip's six time bytes,
@@ -257,7 +249,7 @@ pc98_configure_ram_map(pc98_model_t model)
      * vid_pc98.c) and reports installed memory less 1 MiB as extended; its
      * ITF sizes the DRAM by address wrap-around (see pc98_simm_*), which a
      * 384 KiB block remapped above the DRAM would break. */
-    if (model == PC98_MODEL_BX4)
+    if ((model == PC98_MODEL_BX4) || ((model == PC98_MODEL_AP2) && (pc98_board_variant == PC98_VARIANT_AN)))
         return;
 
     /* 86Box already models the conventional A0000h-FFFFFh hole.  PC-98
@@ -286,6 +278,7 @@ pc98_configure_ram_map(pc98_model_t model)
 }
 
 #define PC98_SIMM_ROWS 10u
+#define PC98_SIMM_SIZED_ROWS 6u /* rows the ITF probes for DRAM */
 #define PC98_SIMM_EXEC_MAPS 255u
 
 typedef struct pc98_mb_t {
@@ -297,7 +290,7 @@ typedef struct pc98_mb_t {
     uint8_t        mouse_divider; /* BFDBh: INT6 rate 120 Hz >> divider */
     pc_timer_t     mouse_timer;
     lpt_t         *printer;
-    void          *usart_kbd; /* keyboard 8251, a device_t instance of the shared core */
+    pc98_kbd_t    *kbd;
     void          *usart_rs; /* RS-232C 8251, a device_t instance of the shared core */
 
     void         *pit;
@@ -309,8 +302,10 @@ typedef struct pc98_mb_t {
     uint8_t       sdip[24];
     uint8_t       sdip_bank;
     uint8_t       display_frequency;
+    uint8_t       vx_f0_mode; /* 00F0h readback bits 1 and 2 */
     uint8_t       bx4_clock_ctrl[2]; /* [0] 9894h, [1] 9892h */
     uint8_t       bx4_cpu_mode; /* 0534h, see pc98_bx4_cpu_mode_out() */
+    uint8_t       bx4_cpu_mode_reset; /* bit 0 changed: CLI/HLT resets the CPU */
     uint8_t       bx4_063f;     /* 063Fh latch, see pc98_bx4_063x_in() */
     /* BX4-family extended printer interface, see pc98_xprn_in(). */
     uint8_t       xprn_mode;    /* 0149h */
@@ -326,6 +321,11 @@ typedef struct pc98_mb_t {
     uint32_t      simm_bank_base[PC98_SIMM_ROWS];
     unsigned      simm_banks;
     uint32_t      simm_fixed; /* DRAM below the rows, decoded flat */
+    unsigned      simm_rows;       /* row registers: BX4 10, An 4 */
+    unsigned      simm_sized_rows; /* rows the ITF probes for DRAM */
+    uint32_t      simm_max_bank;   /* largest DRAM bank a row holds */
+    uint8_t       simm_flag_lo;    /* CG 57xxh cell and line of the byte */
+    uint8_t       simm_flag_a5;    /* that is 0 when the ITF should size */
     int           simm_decoding;
     int           simm_reset; /* no row written since power-on */
     mem_mapping_t simm_map;
@@ -393,7 +393,6 @@ typedef struct pc98_mb_t {
 #endif
     uint8_t    fdc_3mode_dev_sel;
     uint8_t    fdc_3mode_144[2];
-    uint8_t    fdc_3mode_set[2];
     uint8_t    dsw3;
     uint8_t    floppy_startup_density;
     mem_mapping_t da_ram_hole;  /* 80000h-9FFFFh when 861Eh bit5=0 */
@@ -402,6 +401,8 @@ typedef struct pc98_mb_t {
     uint8_t    rtc_ext_mode; /* 0022h: uPD4993 extended-mode switch (bit 4) */
     uint8_t    cal_irq_ctrl; /* 0128h: calendar timer interrupt control */
     pc98_rtc_t rtc;
+    pc_timer_t rtc_tp_timer;
+    uint64_t   rtc_tp_cur_ns;
     nvr_t      nvr;
     uint8_t    rs_irq_mask;
     uint8_t    rs_irq_pending;
@@ -423,6 +424,7 @@ typedef struct pc98_mb_t {
     uint8_t    mbcfg_index;        /* 0411h: motherboard configurator index */
     uint8_t    mbcfg_id_seq;       /* 0413h[00h]: 4-step probe sequence */
     uint8_t    mbcfg_regs[256];    /* 0413h: motherboard configurator data */
+    serial_t  *ccu2;               /* Xe10: the 2nd CCU (COM4), or NULL */
     uint16_t   b00_index;          /* 0B00h: board config index */
     uint8_t    b00_regs[256];      /* 0B02h: board config data */
     uint8_t    dsw1;
@@ -433,527 +435,14 @@ typedef struct pc98_mb_t {
      * unaffected by 8255 mode words and by an 80286 software reset. */
     uint8_t sys_port_c;
 
-    mutex_t   *kbd_lock;
-    pc_timer_t kbd_timer;
-    uint8_t   *kbd_fifo;
-    size_t   kbd_rp;
-    size_t   kbd_count;
-    size_t   kbd_capacity;
-    uint8_t  host_down[512];
-    uint8_t  host_code[512];
-    uint8_t  kbd_code_users[128];
-    uint16_t kbd_repeat_scan; /* 0xffff: no key repeats */
-    uint16_t kbd_repeat_ticks;
-    uint32_t kbd_repeat_wait_us; /* host-time wait while fast forwarding */
-    uint32_t kbd_repeat_host_ms;
-    uint8_t  host_keyboard_layout;
-    uint8_t  kbd_cmd;  /* 486 boards: command awaiting its parameter, or 0 */
-    uint8_t  kbd_leds; /* 486 boards: LED byte set by command 9Dh (bits 3-0) */
-    uint8_t  kbd_ext_mode; /* 486 boards: mode byte set by command 95h */
-    uint16_t kbd_repeat_delay_ms; /* typematic initial delay (ms) */
-    uint16_t kbd_repeat_rate_ms;  /* typematic repeat period (ms) */
     double   artic_ratio; /* ARTIC counts per CPU clock */
 } pc98_mb_t;
 
-/* Translate the normalized 86Box host scan index (Set-1 position for
- * ordinary keys) to a PC-98 keyboard scan value. */
-static uint8_t
-pc98_translate_scan(uint16_t scan)
+void
+machine_pc98_hard_reset_setup(void)
 {
-    if (scan >= 0x02 && scan <= 0x0c)
-        return (uint8_t) (scan - 1); /* 1..- */
-    if (scan >= 0x10 && scan <= 0x19)
-        return scan; /* Q..P */
-    if (scan >= 0x1e && scan <= 0x26)
-        return (uint8_t) (scan - 1); /* A..L */
-    if (scan >= 0x2c && scan <= 0x35)
-        return (uint8_t) (scan - 3); /* Z../ */
-    if (scan >= 0x3b && scan <= 0x44)
-        return (uint8_t) (0x62 + scan - 0x3b); /* F1..F10 */
-
-    switch (scan) {
-        case 0x02a: /* left Shift */
-            return 0x70;
-        case 0x036: /* right Shift: 70h unless the keyboard sends it apart */
-            return 0x7d;
-        case 0x01d: /* left Ctrl */
-        case 0x11d: /* right Ctrl */
-            return 0x74;
-        case 0x038: /* left Alt / PC-98 GRPH */
-        case 0x138: /* right Alt / PC-98 GRPH */
-            return 0x73;
-        case 0x03a: /* Caps Lock */
-            return 0x71;
-        case 0x045: /* PC-98 VF3 */
-            return 0x54;
-        case 0x046: /* PC-98 VF4 */
-            return 0x55;
-        case 0x01:
-            return 0x00; /* ESC */
-        case 0x0d:
-            return 0x0c; /* ^ / = position */
-        case 0x0e:
-            return 0x0e; /* backspace */
-        case 0x0f:
-            return 0x0f; /* tab */
-        case 0x1a:
-            return 0x1a; /* [ */
-        case 0x1b:
-            return 0x1b; /* ] */
-        case 0x1c:
-            return 0x1c; /* return */
-        case 0x27:
-            return 0x26; /* ; */
-        case 0x28:
-            return 0x27; /* : / quote position */
-        case 0x29:
-            return 0x0d; /* yen/backslash-ish position */
-        case 0x2b:
-            return 0x28;
-        case 0x37:
-            return 0x45; /* keypad * */
-        case 0x39:
-            return 0x34; /* space */
-        case 0x47:
-            return 0x42; /* keypad 7 */
-        case 0x48:
-            return 0x43; /* keypad 8 */
-        case 0x49:
-            return 0x44; /* keypad 9 */
-        case 0x4a:
-            return 0x40; /* keypad - */
-        case 0x4b:
-            return 0x46; /* keypad 4 */
-        case 0x4c:
-            return 0x47; /* keypad 5 */
-        case 0x4d:
-            return 0x48; /* keypad 6 */
-        case 0x4e:
-            return 0x49; /* keypad + */
-        case 0x4f:
-            return 0x4a; /* keypad 1 */
-        case 0x50:
-            return 0x4b; /* keypad 2 */
-        case 0x51:
-            return 0x4c; /* keypad 3 */
-        case 0x52:
-            return 0x4e; /* keypad 0 */
-        case 0x53:
-            return 0x50; /* keypad . */
-        case 0x56:
-            return 0x33; /* PC-98 RO key position */
-        case 0x59:
-            return 0x4d; /* keypad = */
-        case 0x70:
-            return 0x72; /* JIS Katakana/Hiragana / PC-98 KANA */
-        case 0x73:
-            return 0x33; /* JIS Ro ("\ _") / PC-98 RO */
-        case 0x79:
-            return 0x35; /* JIS Henkan / PC-98 XFER */
-        case 0x7b:
-            return 0x51; /* JIS Muhenkan / PC-98 NFER */
-        case 0x7d:
-            return 0x0d; /* JIS Yen / PC-98 yen */
-        case 0x7e:
-            return 0x4f; /* keypad , */
-        case 0x57:
-            return 0x52; /* F11 / VF1 */
-        case 0x58:
-            return 0x53; /* F12 / VF2 */
-        case 0x5d:
-            return 0x56; /* F13 / VF5 */
-        case 0x15b:
-            return 0x77; /* left Windows (PC-9801-119 mode 3) */
-        case 0x15c:
-            return 0x78; /* right Windows (PC-9801-119 mode 3) */
-        case 0x15d:
-            return 0x79; /* Application (PC-9801-119 mode 3) */
-        case 0x11c:
-            return 0x1c; /* keypad Enter shares main Enter */
-        case 0x135:
-            return 0x41; /* keypad / */
-        case 0x100:
-            return 0x60; /* Pause / STOP via E1 1D */
-        case 0x137:
-            return 0x61; /* Print Screen / COPY */
-        case 0x145:
-            return 0x60; /* Pause / STOP */
-        case 0x147:
-            return 0x3e; /* Home / HOME CLR */
-        case 0x148:
-            return 0x3a; /* Up */
-        case 0x149:
-            return 0x37; /* Page Up / ROLL DOWN */
-        case 0x14b:
-            return 0x3b; /* Left */
-        case 0x14d:
-            return 0x3c; /* Right */
-        case 0x14f:
-            return 0x3f; /* End / HELP */
-        case 0x150:
-            return 0x3d; /* Down */
-        case 0x151:
-            return 0x36; /* Page Down / ROLL UP */
-        case 0x152:
-            return 0x38; /* Insert */
-        case 0x153:
-            return 0x39; /* Delete */
-        default:
-            return 0xff;
-    }
-}
-
-/* Optional host-side US ANSI symbol adaptation. The guest still receives
- * PC-98 make/break codes, and must use its Japanese alphanumeric keymap.
- * A nonnegative shift value overrides Shift for this make only. Plamo's
- * built-in Linux keymap exchanges the standard PC-98 ` and ~ positions. */
-static uint8_t
-pc98_translate_us_scan(uint16_t scan, int shifted, int layout, int *shift)
-{
-    static const struct {
-        uint16_t scan;
-        uint8_t  code[2];
-        uint8_t  shift[2];
-    } symbols[] = {
-        { 0x03, { 0x02, 0x1a }, { 0, 0 } }, /* 2 @ */
-        { 0x07, { 0x06, 0x0c }, { 0, 0 } }, /* 6 ^ */
-        { 0x08, { 0x07, 0x06 }, { 0, 1 } }, /* 7 & */
-        { 0x09, { 0x08, 0x27 }, { 0, 1 } }, /* 8 * */
-        { 0x0a, { 0x09, 0x08 }, { 0, 1 } }, /* 9 ( */
-        { 0x0b, { 0x0a, 0x09 }, { 0, 1 } }, /* 0 ) */
-        { 0x0c, { 0x0b, 0x33 }, { 0, 1 } }, /* - _ */
-        { 0x0d, { 0x0b, 0x26 }, { 1, 1 } }, /* = + */
-        { 0x1a, { 0x1b, 0x1b }, { 0, 1 } }, /* [ { */
-        { 0x1b, { 0x28, 0x28 }, { 0, 1 } }, /* ] } */
-        { 0x27, { 0x26, 0x27 }, { 0, 0 } }, /* ; : */
-        { 0x28, { 0x07, 0x02 }, { 1, 1 } }, /* ' " */
-        { 0x2b, { 0x0d, 0x0d }, { 0, 1 } }, /* backslash | */
-        { 0x39, { 0x34, 0x34 }, { 0, 0 } }  /* space */
-    };
-
-    if (scan == 0x29) {
-        *shift = 1;
-        if (layout == PC98_HOST_KEYS_US_PLAMO)
-            return shifted ? 0x0c : 0x1a;
-        return shifted ? 0x1a : 0x0c;
-    }
-    for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) {
-        if (symbols[i].scan == scan) {
-            *shift = symbols[i].shift[shifted];
-            return symbols[i].code[shifted];
-        }
-    }
-    return pc98_translate_scan(scan);
-}
-
-/* Called with kbd_lock held. */
-static void
-pc98_kbd_queue(pc98_mb_t *d, uint8_t value)
-{
-    if (d->kbd_count == d->kbd_capacity) {
-        size_t   capacity = d->kbd_capacity ? d->kbd_capacity * 2 : PC98_KBD_FIFO_INITIAL;
-        uint8_t *fifo;
-
-        if (capacity <= d->kbd_capacity) {
-            fatal("PC-98 keyboard FIFO capacity overflow\n");
-            return;
-        }
-
-        fifo = (uint8_t *) malloc(capacity);
-        if (!fifo) {
-            fatal("PC-98 keyboard FIFO allocation failed\n");
-            return;
-        }
-
-        for (size_t i = 0; i < d->kbd_count; i++)
-            fifo[i] = d->kbd_fifo[(d->kbd_rp + i) % d->kbd_capacity];
-        free(d->kbd_fifo);
-        d->kbd_fifo     = fifo;
-        d->kbd_capacity = capacity;
-        d->kbd_rp       = 0;
-    }
-
-    d->kbd_fifo[(d->kbd_rp + d->kbd_count) % d->kbd_capacity] = value;
-    d->kbd_count++;
-}
-
-/* Called with kbd_lock held. Always restore the physical host Shift state
- * before the next event, including when another ordinary key is held. */
-static void
-pc98_kbd_make(pc98_mb_t *d, uint8_t code, int shift)
-{
-    int change_shift = shift >= 0 && shift != !!d->kbd_code_users[0x70];
-
-    if (change_shift)
-        pc98_kbd_queue(d, shift ? 0x70 : 0xf0);
-    pc98_kbd_queue(d, code);
-    if (change_shift)
-        pc98_kbd_queue(d, shift ? 0xf0 : 0x70);
-}
-
-/* Keyboard reset: the keyboard drops its pending bytes, then rescans its
- * matrix and reports every key still down as a fresh make, shift keys first.
- * The ITF depends on that: it resets the keyboard with a BREAK and gives the
- * first byte only a few milliseconds to arrive, so HELP, the clock-select
- * keys and the other power-on keys work only when held through the reset. */
-static void
-pc98_kbd_clear(pc98_mb_t *d)
-{
-    thread_wait_mutex(d->kbd_lock);
-    d->kbd_rp = d->kbd_count = 0;
-    d->kbd_cmd               = 0;
-    d->kbd_ext_mode          = 0;
-    d->kbd_repeat_delay_ms   = 500;
-    d->kbd_repeat_rate_ms    = 60;
-    for (uint8_t i = 0; i < 0x80; i++) {
-        uint8_t code = (i + 0x70) & 0x7f;
-
-        /* Mode is back to 0: no Windows, Application or separate right Shift. */
-        if ((code < 0x75) && d->kbd_code_users[code])
-            pc98_kbd_queue(d, code);
-    }
-    if ((d->kbd_repeat_scan != 0xffff) && (keyboard_repeat_mode == KEYBOARD_REPEAT_EMULATED)) {
-        d->kbd_repeat_ticks   = PC98_KBD_TICKS(d->kbd_repeat_delay_ms);
-        d->kbd_repeat_wait_us = (uint32_t) d->kbd_repeat_delay_ms * 1000u;
-        keyboard_repeat_host_start(&d->kbd_repeat_host_ms);
-    } else
-        d->kbd_repeat_ticks = 0;
-    thread_release_mutex(d->kbd_lock);
-}
-
-/* The PC-9801-119 keyboard sends right Shift (7Dh) apart from left Shift and
- * the Windows and Application keys (77h-79h) only after the host selects
- * mode 3 with command 95h, as NP2kai's keystat.c and MAME's pc98_kbd.cpp do;
- * until then right Shift is sent as Shift (70h) and the others not at all.
- * Only the 486 boards answer 95h, so the earlier models never send them.
- * The host US-layout adaptation tracks Shift as 70h alone, so right Shift
- * stays 70h there. Returns the code to send, or FFh for none. */
-static uint8_t
-pc98_kbd_model_code(const pc98_mb_t *d, uint8_t code)
-{
-    const int ext = PC98_MODEL_IS_486(d->model) && (d->kbd_ext_mode == 3);
-
-    if (code == 0x7d)
-        return (ext && (d->host_keyboard_layout == PC98_HOST_KEYS_NATIVE)) ? 0x7d : 0x70;
-    if ((code >= 0x75) && (code != 0xff) && !ext)
-        return 0xff;
-    return code;
-}
-
-static int
-pc98_kbd_can_repeat(uint8_t code)
-{
-    return code < 0x70 && code != 0x60 && code != 0x61; /* STOP and COPY are actions. */
-}
-
-/* A host symbol may change its translated key when Shift changes. Retire the
- * old mapping before making the new one, respecting aliases still held. */
-static void
-pc98_kbd_repeat(pc98_mb_t *d)
-{
-    uint16_t scan = d->kbd_repeat_scan;
-    uint8_t  code = d->host_code[scan];
-    uint8_t  next = code;
-    int      shift = -1;
-
-    if (d->host_keyboard_layout != PC98_HOST_KEYS_NATIVE)
-        next = pc98_translate_us_scan(scan, !!d->kbd_code_users[0x70],
-                                      d->host_keyboard_layout, &shift);
-    if (next != code) {
-        if (--d->kbd_code_users[code] == 0)
-            pc98_kbd_queue(d, (uint8_t) (code | 0x80));
-        d->host_code[scan] = next;
-        if (next != 0xff && d->kbd_code_users[next]++ == 0)
-            pc98_kbd_make(d, next, shift);
-        if (!pc98_kbd_can_repeat(next))
-            d->kbd_repeat_ticks = 0;
-        return;
-    }
-
-    /* NEC's keyboard sends a break and a make for each repeat. The VX BIOS
-     * toggles its held-key bit for every byte, so another make alone clears it. */
-    pc98_kbd_queue(d, (uint8_t) (code | 0x80));
-    pc98_kbd_make(d, code, shift);
-}
-
-static void
-pc98_kbd_tick(void *priv)
-{
-    int                can_receive;
-    pc98_mb_t         *d  = (pc98_mb_t *) priv;
-    serial_endpoint_t *ep = i8251_endpoint(d->usart_kbd);
-
-    /* Only the emulation thread advances the USART and raises IRQ1. The
-     * host side only changes key state and queues transitions under the lock. */
-    timer_advance_u64(&d->kbd_timer, (uint64_t) (PC98_KBD_BYTE_US * TIMER_USEC));
-    thread_wait_mutex(d->kbd_lock);
-    can_receive = serial_endpoint_can_receive(ep);
-    if (d->kbd_repeat_ticks && --d->kbd_repeat_ticks == 0) {
-        if (keyboard_repeat_mode != KEYBOARD_REPEAT_EMULATED) {
-            /* The user switched to the host's repeat while a key was held. */
-        } else if (!keyboard_repeat_host_due(&d->kbd_repeat_host_ms, d->kbd_repeat_wait_us)) {
-            /* Fast forward: wait for host time too, a byte time at a time. */
-            d->kbd_repeat_ticks = 1;
-        } else {
-            d->kbd_repeat_ticks   = PC98_KBD_TICKS(d->kbd_repeat_rate_ms);
-            d->kbd_repeat_wait_us = (uint32_t) d->kbd_repeat_rate_ms * 1000u;
-            /* Physical transitions take precedence if the guest falls behind. */
-            if (can_receive && !d->kbd_count)
-                pc98_kbd_repeat(d);
-        }
-    }
-    if (can_receive && d->kbd_count) {
-        serial_endpoint_receive(ep, d->kbd_fifo[d->kbd_rp]);
-        d->kbd_rp = (d->kbd_rp + 1) % d->kbd_capacity;
-        if (--d->kbd_count == 0)
-            d->kbd_rp = 0;
-    }
-    thread_release_mutex(d->kbd_lock);
-}
-
-static void
-pc98_keyboard_host(uint16_t scan, int down, void *priv)
-{
-    pc98_mb_t *d = (pc98_mb_t *) priv;
-    uint8_t    code;
-    int        shift = -1;
-
-    if (scan >= 512)
-        return;
-    down = !!down;
-    thread_wait_mutex(d->kbd_lock);
-    /* Host auto-repeat is independent of the emulated keyboard clock: it is
-       ignored, unless the user chose the host's key repeat. */
-    if (down == d->host_down[scan]) {
-        if (down && (keyboard_repeat_mode == KEYBOARD_REPEAT_HOST) && (d->kbd_repeat_scan == scan) &&
-            (d->host_code[scan] != 0xff) && pc98_kbd_can_repeat(d->host_code[scan]) && !d->kbd_count)
-            pc98_kbd_repeat(d);
-        thread_release_mutex(d->kbd_lock);
-        return;
-    }
-    d->host_down[scan] = down;
-    code = d->host_code[scan];
-    if (!down) {
-        if (code != 0xff && --d->kbd_code_users[code] == 0)
-            pc98_kbd_queue(d, (uint8_t) (code | 0x80));
-        d->host_code[scan] = 0xff;
-        if (d->kbd_repeat_scan == scan) {
-            d->kbd_repeat_scan  = 0xffff;
-            d->kbd_repeat_ticks = 0;
-        }
-    } else {
-        code = d->host_keyboard_layout == PC98_HOST_KEYS_NATIVE ? pc98_translate_scan(scan) :
-               pc98_translate_us_scan(scan, !!d->kbd_code_users[0x70], d->host_keyboard_layout, &shift);
-        code               = pc98_kbd_model_code(d, code);
-        d->host_code[scan] = code;
-        if (code != 0xff && d->kbd_code_users[code]++ == 0) {
-            pc98_kbd_make(d, code, shift);
-            if (pc98_kbd_can_repeat(code)) {
-                d->kbd_repeat_scan    = scan;
-                d->kbd_repeat_ticks   = (keyboard_repeat_mode == KEYBOARD_REPEAT_EMULATED) ? PC98_KBD_TICKS(d->kbd_repeat_delay_ms) : 0;
-                d->kbd_repeat_wait_us = (uint32_t) d->kbd_repeat_delay_ms * 1000u;
-                keyboard_repeat_host_start(&d->kbd_repeat_host_ms);
-            }
-        }
-    }
-    thread_release_mutex(d->kbd_lock);
-}
-
-/* The keyboards of the 486 boards take host commands, each answered with
- * ACK (FAh) or NAK (FCh) through the same FIFO as the key codes, as NP2kai's
- * keystat.c and MAME's pc98_kbd.cpp model them:
- *
- *   95h  extended key mode (PC-9801-98/119); ACK, then parameter byte, ACK;
- *        03h enables 7Dh and 77h-79h (see pc98_kbd_model_code)
- *   96h  mode identification (PC-9801-98); ACK, A0h, 85h (normal mode)
- *   9Ch  typematic setting; ACK, then parameter byte, ACK (delay + rate)
- *   9Dh  LEDs; ACK, then 60h (read: ACK, 70h | LEDs) or 7xh (set: ACK)
- *   9Fh  keyboard ID: ACK, A0h, 80h
- *   other 9xh and anything else: NAK */
-static void
-pc98_kbd_command(pc98_mb_t *d, uint8_t data)
-{
-    thread_wait_mutex(d->kbd_lock);
-    if (d->kbd_cmd) {
-        const uint8_t cmd = d->kbd_cmd;
-
-        d->kbd_cmd = 0;
-        if (cmd == 0x9c) {
-            static const uint16_t delays[4] = { 250, 500, 500, 1000 };
-            const uint8_t         rate_code = data & 0x1fu;
-
-            d->kbd_repeat_delay_ms = delays[(data >> 5) & 3u];
-            d->kbd_repeat_rate_ms  = (uint16_t) ((rate_code ? rate_code : 1u) * 20u);
-            pc98_kbd_queue(d, 0xfa);
-        } else if (cmd == 0x95) {
-            d->kbd_ext_mode = data;
-            pc98_kbd_queue(d, 0xfa);
-        } else if (data == 0x60) {
-            pc98_kbd_queue(d, 0xfa);
-            pc98_kbd_queue(d, (uint8_t) (0x70u | d->kbd_leds));
-        } else if ((data & 0xf0u) == 0x70u) {
-            d->kbd_leds = data & 0x0fu;
-            pc98_kbd_queue(d, 0xfa);
-        }
-    } else {
-        switch (data) {
-            case 0x95:
-            case 0x9c:
-            case 0x9d:
-                d->kbd_cmd = data;
-                pc98_kbd_queue(d, 0xfa);
-                break;
-            case 0x96:
-                pc98_kbd_queue(d, 0xfa);
-                pc98_kbd_queue(d, 0xa0);
-                pc98_kbd_queue(d, 0x85);
-                break;
-            case 0x9f:
-                pc98_kbd_queue(d, 0xfa);
-                pc98_kbd_queue(d, 0xa0);
-                pc98_kbd_queue(d, 0x80);
-                break;
-            default:
-                pc98_kbd_queue(d, 0xfc);
-                break;
-        }
-    }
-    thread_release_mutex(d->kbd_lock);
-}
-
-static void
-pc98_kbd_dev_write(struct serial_s *serial, void *priv, uint8_t data)
-{
-    (void) serial;
-    pc98_mb_t *d = (pc98_mb_t *) priv;
-    /* The standard pre-119 keyboard meaningfully requires reset only; later
-     * 9xh command families are keyboard-model specific. */
-    if (data == 0xff) {
-        pc98_kbd_clear(d);
-        return;
-    }
-    if (PC98_MODEL_IS_486(d->model))
-        pc98_kbd_command(d, data);
-}
-
-/* A UART BREAK from the guest resets the keyboard. */
-static void
-pc98_kbd_control(void *priv, uint32_t flags)
-{
-    pc98_mb_t *d = (pc98_mb_t *) priv;
-
-    if (flags & CHAR_COM_BREAK)
-        pc98_kbd_clear(d);
-}
-
-static void
-pc98_kbd_rxrdy(void *opaque, int level)
-{
-    (void) opaque;
-    if (level)
-        picint(1u << 1);
-    else
-        picintc(1u << 1);
+    pc98_kbd_set_help_at_reset();
+    pc_reset_hard();
 }
 
 static uint8_t
@@ -1236,6 +725,30 @@ pc98_rtc_strobe(pc98_rtc_t *r, nvr_t *nvr)
             break;
         case PC98_RTC_TIME_READ:
             pc98_rtc_capture_time(r);
+            break;
+        case 4: /* TP = 64 Hz */
+            r->tp_period_ns = 15625000u;
+            break;
+        case 5: /* 256 Hz */
+            r->tp_period_ns = 3906250u;
+            break;
+        case 6: /* 2048 Hz */
+            r->tp_period_ns = 488281u;
+            break;
+        case 7: /* 4096 Hz */
+            r->tp_period_ns = 244141u;
+            break;
+        case 8: /* 1 s */
+            r->tp_period_ns = 1000000000u;
+            break;
+        case 9: /* 10 s */
+            r->tp_period_ns = 10000000000ULL;
+            break;
+        case 10: /* 30 s */
+            r->tp_period_ns = 30000000000ULL;
+            break;
+        case 11: /* 60 s */
+            r->tp_period_ns = 60000000000ULL;
             break;
         default:
             break;
@@ -1792,19 +1305,6 @@ pc98_rs_fifo_out(uint16_t port, uint8_t val, void *priv)
             break;
     }
 }
-static uint8_t
-usart_kbd_in(uint16_t port, void *priv)
-{
-    pc98_mb_t *d = (pc98_mb_t *) priv;
-    return i8251_read_ctl(d->usart_kbd, (port >> 1) & 1);
-}
-static void
-usart_kbd_out(uint16_t port, uint8_t val, void *priv)
-{
-    pc98_mb_t *d = (pc98_mb_t *) priv;
-    i8251_write_ctl(d->usart_kbd, (port >> 1) & 1, val);
-}
-
 static unsigned
 pc98_pit_reg(uint16_t port)
 {
@@ -2113,19 +1613,6 @@ dma_ext_misc_outw(uint16_t port, uint16_t val, void *priv)
 
 extern void fdc_update_rates(fdc_t *fdc);
 
-/* The Ap2, BX4 and Xe10 implement 04BEh as a direct DENSEL control. */
-static int
-pc98_has_densel_3mode(const pc98_mb_t *d)
-{
-    return (d->model == PC98_MODEL_AP2) || (d->model == PC98_MODEL_BX4);
-}
-
-static int
-pc98_3mode_drive_valid(const pc98_mb_t *d, unsigned drive)
-{
-    return (drive < 2u) && fdd_get_flags(d->fdc->fdd[drive]) && !fdd_is_525(d->fdc->fdd[drive]);
-}
-
 static void
 pc98_fdc_density_for_drive(pc98_mb_t *d, int is_2hd, unsigned drive)
 {
@@ -2153,19 +1640,6 @@ pc98_fdc_density_for_drive(pc98_mb_t *d, int is_2hd, unsigned drive)
     d->fdc->rate     = is_2hd ? 0 : 2; /* 500 kbit/s : 250 kbit/s */
     d->fdc->bit_rate = is_2hd ? 500 : 250;
     fdc_update_densel_polarity(d->fdc, densel_polarity);
-
-    if (pc98_has_densel_3mode(d)) {
-        /* Once 04BEh has been written, bit 0 drives DENSEL directly: high
-         * for a 3-mode drive, inverted for a PC-98 2HD drive. */
-        int force = 0;
-
-        if (pc98_3mode_drive_valid(d, drive) && d->fdc_3mode_set[drive]) {
-            const int densel = d->fdc_3mode_144[drive] ^ !!fdd_get_invert_densel(d->fdc->fdd[drive]);
-
-            force = densel ? 2 : 3;
-        }
-        fdc_update_densel_force(d->fdc, force);
-    }
 }
 
 static void
@@ -2425,6 +1899,9 @@ pc98_fdc_apply_ctrl(pc98_mb_t *d, uint8_t val,
     if (!in_reset) {
         /* Route is now established before the post-reset IRQ is scheduled. */
         fdc_write(2, dor | 0x04u, d->fdc);
+        /* The core has already reported these READY lines at reset release. */
+        d->ready_seen         = d->fdc->reset_sis_mask;
+        d->fdc->ready_dropped = 0;
         pc98_fdc_density(d, !!(d->fdc_mode & PC98_FDC_MODE_FDE));
         pc98_fdc_apply_dma_gate(d);
     }
@@ -2505,6 +1982,34 @@ pc98_fdc_serve_sis(pc98_mb_t *d, unsigned bank)
     return 1;
 }
 
+/* MSR D3-D0 (DnB): a drive is busy in seek mode from the start of its SEEK or
+ * RECALIBRATE until SENSE INTERRUPT STATUS has taken the seek end.  Here the
+ * seek completes at once, so that is the time its result sits in a queue.  It
+ * is one 765 behind both identities, so both queues count.  NEC's Windows 95
+ * floppy driver (HSFLOP.PDR) reads the MSR in its interrupt handler and takes
+ * a seek end as its own only with one of these bits set; otherwise it files
+ * the status as a ready change and waits for the seek until its timeout,
+ * forever retrying the recalibrate before its first READ ID.
+ *
+ * Only seek ends (ST0 SE set) count. A READY change (ST0 C0h + unit, queued by
+ * pc98_fdc_ready_poll) leaves DnB clear, and HSFLOP relies on that: with DnB
+ * set it takes the interrupt for a seek end, finds SE clear and drops it, so a
+ * disk swap never reached its media-change flag and Windows 95 went on using
+ * the previous disk's cached sectors. */
+static uint8_t
+pc98_fdc_seek_busy(const pc98_mb_t *d)
+{
+    uint8_t busy = 0u;
+
+    for (unsigned bank = 0; bank < 2u; bank++) {
+        for (unsigned n = 0; n < d->sis_q_n[bank]; n++) {
+            if (d->sis_q[bank][n][0] & 0x20u)
+                busy |= (uint8_t) (1u << (d->sis_q[bank][n][0] & 3u));
+        }
+    }
+    return busy;
+}
+
 static void
 pc98_seek_irq_640_tick(void *priv)
 {
@@ -2569,11 +2074,19 @@ pc98_fdc_ready_poll(void *priv)
         return;
 
     /* A host swap ejects and inserts while paused, so READY may look
-     * unchanged; the removal hook records the drop. */
-    const uint8_t changed = (ready ^ d->ready_seen) | (d->fdc->ready_dropped & d->ready_seen);
+     * unchanged; the removal hook records the drop as a fall the poll did
+     * not see. ST0 NR carries the new READY level, so software can tell a
+     * removal from an insertion. */
+    const uint8_t fell = d->fdc->ready_dropped & d->ready_seen;
+    const uint8_t seen = d->ready_seen & ~fell;
     for (unsigned unit = 0; unit < 4u; unit++) {
-        if (changed & (1u << unit))
-            pc98_fdc_queue_sis(d, bank, (uint8_t) (0xc0u | unit), (uint8_t) d->fdc->pcn[unit]);
+        const uint8_t bit = (uint8_t) (1u << unit);
+        const uint8_t pcn = (uint8_t) d->fdc->pcn[unit];
+
+        if (fell & bit)
+            pc98_fdc_queue_sis(d, bank, (uint8_t) (0xc8u | unit), pcn);
+        if ((ready ^ seen) & bit)
+            pc98_fdc_queue_sis(d, bank, (uint8_t) (0xc0u | unit | ((ready & bit) ? 0u : 0x08u)), pcn);
     }
     d->ready_seen         = ready;
     d->fdc->ready_dropped = 0u;
@@ -2907,12 +2420,12 @@ fdc_in(uint16_t port, void *priv)
                 /* While this identity owns a buffered SIS result, report a result
                  * phase independently of the other identity. */
                 if (d->sis_res_n[bank])
-                    return 0xd0u;
+                    return 0xd0u | pc98_fdc_seek_busy(d);
                 /* A wrapper-owned seek is parameter-driven even though the generic
                  * core is idle.  Expose CB while its parameters are being accepted. */
                 if (d->wrapper_seek_need)
-                    return 0x90u;
-                return fdc_read(4, d->fdc);
+                    return 0x90u | pc98_fdc_seek_busy(d);
+                return fdc_read(4, d->fdc) | pc98_fdc_seek_busy(d);
             }
         case 0x92:
         case 0xca:
@@ -2972,9 +2485,6 @@ fdc_in(uint16_t port, void *priv)
              * currently selected 1.44MB access mode. */
             if (d->fdc_3mode_dev_sel >= 2 || !fdd_get_flags(d->fdc->fdd[d->fdc_3mode_dev_sel]) || fdd_is_525(d->fdc->fdd[d->fdc_3mode_dev_sel]))
                 return 0x00;
-            if (pc98_has_densel_3mode(d))
-                /* Bit 4 is the drive-side DENSEL (inverse of the line for a PC-98 2HD drive). */
-                return (uint8_t) (0xeeu | (!!fdd_get_densel(d->fdc->fdd[d->fdc_3mode_dev_sel]) << 4) | !!d->fdc_3mode_144[d->fdc_3mode_dev_sel]);
             return (uint8_t) (0xeeu | (!!(d->fdc_mode & PC98_FDC_MODE_FDE) << 4) | !!d->fdc_3mode_144[d->fdc_3mode_dev_sel]);
         default:
             return 0xff;
@@ -3156,10 +2666,8 @@ fdc_out(uint16_t port, uint8_t val, void *priv)
             }
         case 0x04be:
             d->fdc_3mode_dev_sel = (uint8_t) ((val & 0x60) >> 5);
-            if ((val & 0x10) && pc98_3mode_drive_valid(d, d->fdc_3mode_dev_sel)) {
+            if ((val & 0x10) && d->fdc_3mode_dev_sel < 2 && fdd_get_flags(d->fdc->fdd[d->fdc_3mode_dev_sel]) && !fdd_is_525(d->fdc->fdd[d->fdc_3mode_dev_sel]))
                 d->fdc_3mode_144[d->fdc_3mode_dev_sel] = val & 1;
-                d->fdc_3mode_set[d->fdc_3mode_dev_sel] = 1;
-            }
             /* DENSEL means opposite spindle speeds to 5.25-inch and 3.5-inch
              * dual-RPM mechanisms.  Refresh it even for a select-only write so
              * mixed-form-factor drive pairs cannot inherit each other's RPM. */
@@ -3259,14 +2767,38 @@ pc98_protect_mem_out(uint16_t port, uint8_t val, void *priv)
 }
 
 static void
+pc98_rtc_tp_tick(void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (d->rtc_tp_cur_ns == 0)
+        return;
+    timer_advance_u64(&d->rtc_tp_timer, (uint64_t) ((double) d->rtc_tp_cur_ns * (double) TIMER_USEC / 1000.0));
+    if (d->cal_irq_ctrl & 1u)
+        picint(1u << 15);
+}
+
+/* Reprogram the timing pulse generator after a command strobe. */
+static void
+pc98_rtc_tp_update(pc98_mb_t *d)
+{
+    if (d->rtc.tp_period_ns == d->rtc_tp_cur_ns)
+        return;
+    d->rtc_tp_cur_ns = d->rtc.tp_period_ns;
+    if (d->rtc_tp_cur_ns == 0)
+        timer_disable(&d->rtc_tp_timer);
+    else
+        timer_on_auto(&d->rtc_tp_timer, (double) d->rtc_tp_cur_ns / 1000.0);
+}
+
+static void
 rtc_out(uint16_t port, uint8_t val, void *priv)
 {
     pc98_mb_t *d = (pc98_mb_t *) priv;
     (void) port;
-    if (d->rtc_ext_mode & 0x10u)
-        return;
     d->rtc_ctrl = val;
     pc98_rtc_write(&d->rtc, &d->nvr, val);
+    pc98_rtc_tp_update(d);
 }
 
 static uint8_t
@@ -3346,7 +2878,7 @@ pc98_sdip_filename(pc98_model_t model)
     switch (model) {
         case PC98_MODEL_BX4: return (pc98_board_variant == PC98_VARIANT_XE10) ? "pc9821xe10.sdip" : "pc9801bx4.sdip";
         case PC98_MODEL_DA:  return "pc9801da.sdip";
-        case PC98_MODEL_AP2: return "pc9821ap2.sdip";
+        case PC98_MODEL_AP2: return (pc98_board_variant == PC98_VARIANT_AN) ? "pc9821an.sdip" : "pc9821ap2.sdip";
         default:            return "pc9801vx.sdip";
     }
 }
@@ -3454,7 +2986,15 @@ pc98_sdip_translate(pc98_mb_t *d)
         pc98_da_ram_hole_update(d);
     } else {
         d->dsw1 = d->sdip[0] | 1u;
-        d->dsw2 = (d->sdip[1] & 0xefu) | ((d->sdip[3] & 0x20u) >> 1);
+        d->dsw2 = (uint8_t) (d->sdip[1] & 0xefu);
+        /* 871Eh bit 5 is the AP2 board's sound-presence strap.  Do not
+         * derive PPI 31h bit 4 from it: the AP2 firmware treats that
+         * input as "onboard sound present" and re-enables the sound
+         * function in A3FEAh on every cold boot, so Setup's
+         * "use no sound" choice cannot survive a reboot.  Keep 871Eh
+         * itself untouched; only the derived strap is held low. */
+        if (d->model != PC98_MODEL_AP2)
+            d->dsw2 |= (uint8_t) ((d->sdip[3] & 0x20u) >> 1);
         d->dsw3 = ((d->sdip[2] & 3u) ^ 1u) | (d->sdip[2] & 0x7cu);
     }
     if (pc98_fdc_selected_bank(d) != old_bank) {
@@ -3662,10 +3202,16 @@ static void pc98_cpu_reset_out(uint16_t port, uint8_t val, void *priv);
  *     bit 0, and reads it back at F800:1C68 and F800:289F.
  *   - The setup program returns to ITF F800:255C, which sets SHUT0/SHUT1,
  *     writes the inverse of bit 0 back to 0534h and halts with interrupts
- *     off (F800:2574-257E): the board must reset the CPU when bit 0
- *     changes, and the next ITF pass rewrites bit 0 from the setting.
+ *     off (F800:2574-257E), waiting to be reset.
+ *   - The reset entry (bank 7 FD80:001B-0025), seeing SHUT0/SHUT1 set,
+ *     flips bit 0 back and goes on into the ITF without halting; it must
+ *     not be reset there.  The ITF then rewrites bit 0 from the setting.
  * So this is a read/write latch that powers on as zero and survives a CPU
- * reset, and a write that changes bit 0 resets the CPU as F0h does.
+ * reset; a write that changes bit 0 arms a CPU reset (as F0h's) which the
+ * next HLT with interrupts off takes, and the next 0534h write or CPU reset
+ * disarms it.  Resetting on the write itself made the reset entry reset the
+ * CPU again on every pass, so every SHUT0/SHUT1 reboot (a program's
+ * F0h restart, MS-DOS's) hung at the reset vector.
  * Undecoded, it read FFh, so POST took the bit-0 branches, and leaving the
  * setup menu hung on a blank screen.  Whatever bit 0 switches on the board
  * (presumably the CPU clock mode) is not emulated. */
@@ -3682,9 +3228,17 @@ pc98_bx4_cpu_mode_out(uint16_t port, uint8_t val, void *priv)
     pc98_mb_t    *d       = (pc98_mb_t *) priv;
     const uint8_t changed = (uint8_t) (d->bx4_cpu_mode ^ val);
 
-    d->bx4_cpu_mode = val;
-    if (changed & 0x01u)
-        pc98_cpu_reset_out(port, 0x00, priv);
+    d->bx4_cpu_mode       = val;
+    d->bx4_cpu_mode_reset = !!(changed & 0x01u);
+}
+
+static void
+pc98_bx4_hlt(void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (d->bx4_cpu_mode_reset && !(cpu_state.flags & I_FLAG))
+        pc98_cpu_reset_out(0x0534, 0x00, priv);
 }
 
 /* BX4-family 063Eh/063Fh.  Their function is not known.  The ITF writes
@@ -3784,7 +3338,10 @@ pc98_xprn_out(uint16_t port, uint8_t val, void *priv)
  *     reset signature is 043xh (DX2) as 0480h (DX4) (patch at F800:6A20),
  *     programs the controller at 0411h/0413h and a 16550 at 238h-23Fh
  *     (F800:6A40, 42BB, 6A80), and the setup program offers the 2nd CCU
- *     (bank 3 offset 7BF1h selects its menu table 0370h over 4B52h).  The
+ *     (bank 3 offset 7BF1h selects its menu table 0370h over 4B52h).  It
+ *     also reports that CCU to software: the ITF sets bit 3 of F800:0E91h
+ *     in shadow RAM from this bit alone (F800:2E94), and Windows 95's
+ *     detection registers the port from that flag without probing it.  The
  *     stock BX4 is an i486DX2-66 board, which would then name its own CPU a
  *     DX4 at 100 MHz, so on the BX4 it reads 0; the ITF still recognizes a
  *     DX4 (0480h) or a DX4 OverDrive (1480h, F800:41A9) without it.
@@ -3792,17 +3349,29 @@ pc98_xprn_out(uint16_t port, uint8_t val, void *priv)
  * PC-9821 core measured 063Dh = ECh on one (docs/probes/PORTS.TXT), and its
  * CPU, an Am486DX4, resets with signature 0432h and has no CPUID
  * (docs/z486-local-patch.md), which is why the ITF needs the strap to call
- * it a DX4.  Undecoded, 063Dh read FFh.  On the BX4 the bits the firmware
- * does not read stay 1. */
+ * it a DX4.  With COM4 disabled the board has no 2nd CCU, so the Xe10 clears
+ * the bit and the firmware neither sets up, offers nor reports one; a CPU
+ * with signature 043xh then keeps it, as on the BX4.  Undecoded, 063Dh read
+ * FFh.  On the BX4 the bits the firmware does not read stay 1. */
 #define PC98_BX4_STRAP  0xbdu
 #define PC98_XE10_STRAP 0xecu
+#define PC98_STRAP_CCU2 0x40u
+
+/* The PC-9821Xe10's 2nd CCU is the COM4 slot. */
+static int
+pc98_has_ccu2(void)
+{
+    return (pc98_board_variant == PC98_VARIANT_XE10) && com_ports[3].enabled;
+}
 
 static uint8_t
 pc98_bx4_strap_in(uint16_t port, void *priv)
 {
     (void) port;
     (void) priv;
-    return (pc98_board_variant == PC98_VARIANT_XE10) ? PC98_XE10_STRAP : PC98_BX4_STRAP;
+    if (pc98_board_variant != PC98_VARIANT_XE10)
+        return PC98_BX4_STRAP;
+    return pc98_has_ccu2() ? PC98_XE10_STRAP : (PC98_XE10_STRAP & (uint8_t) ~PC98_STRAP_CCU2);
 }
 
 /* BX4 18F0h (index) / 18F2h (data), 16-bit registers.  There is no NEC
@@ -3909,17 +3478,40 @@ pc98_bx4_cfg_out(uint16_t port, uint8_t val, void *priv)
  * starts at 48 MiB and is probed at 64 MiB, and a mapping that stopped there
  * read FFh and POST printed MEMORY ERROR 0004000000.
  */
-#define PC98_SIMM_MAX_BANK 0x01000000u
+/*
+ * The PC-9821An uses the same registers with no DRAM below the rows: it has
+ * no memory on the board, only four rows (two pairs of double-sided 72-pin
+ * SIMMs) of 4, 8, 16 or 32 MiB, row 0 starting at 0.  Its ITF (bank 4
+ * 2B68h-2C3Ch) sets row n's start just above the DRAM found so far and its
+ * end to FFh (one 16-bit OUT to 0530h), writes zeros at start + 0, 4, 8 and
+ * 16 MiB and a 16-byte signature at the start, and takes the bank size from
+ * the first of those where the signature reappears (32 MiB if none); a row
+ * whose start does not read back the signature is left empty, with its end
+ * just below its start.  Only one half of the signature failing (dwords 0
+ * and 2, or 1 and 3: one SIMM of a pair) is SIMM SETTING ERROR.  It saves
+ * the rows, as the BX4 does, in CG 5772h/5773h (2C73h) and restores them
+ * (2AC8h) unless SDIP 5612h line 7 bit 2 is set or CG 5771h line 2Dh reads
+ * 0 (2A9Fh-2AC5h).  The installed RAM is laid out in power-of-two banks of
+ * up to 32 MiB from address 0, largest first; what four such banks cannot
+ * hold is left out.  Below 1 MiB row 0 is the RAM itself, so the decoding
+ * mapping starts at 1 MiB.
+ */
 #define PC98_SIMM_TOP      ((PC98_SIMM_EXEC_MAPS + 1u) << 20)
 
 static uint32_t
-pc98_simm_pow2_floor(uint32_t v)
+pc98_simm_pow2_floor(const pc98_mb_t *d, uint32_t v)
 {
-    uint32_t p = PC98_SIMM_MAX_BANK;
+    uint32_t p = d->simm_max_bank;
 
     while (p > v)
         p >>= 1;
     return p;
+}
+
+static int
+pc98_simm_is_an(const pc98_mb_t *d)
+{
+    return (d->model == PC98_MODEL_AP2) && (pc98_board_variant == PC98_VARIANT_AN);
 }
 
 static void
@@ -3929,12 +3521,26 @@ pc98_simm_layout(pc98_mb_t *d)
     uint32_t       base;
     uint32_t       left;
 
-    d->simm_fixed = pc98_simm_pow2_floor(total);
+    if (pc98_simm_is_an(d)) {
+        d->simm_rows       = 4u;
+        d->simm_sized_rows = 4u;
+        d->simm_max_bank   = 0x02000000u;
+        d->simm_flag_lo    = 0x71u;
+        d->simm_flag_a5    = 0x2du;
+        d->simm_fixed      = 0u;
+    } else {
+        d->simm_rows       = PC98_SIMM_ROWS;
+        d->simm_sized_rows = PC98_SIMM_SIZED_ROWS;
+        d->simm_max_bank   = 0x01000000u;
+        d->simm_flag_lo    = 0x72u;
+        d->simm_flag_a5    = 0x27u;
+        d->simm_fixed      = pc98_simm_pow2_floor(d, total);
+    }
     base          = d->simm_fixed;
     left          = total - d->simm_fixed;
     d->simm_banks = 0;
-    while ((left >= 0x00100000u) && (d->simm_banks < PC98_SIMM_ROWS)) {
-        const uint32_t size = pc98_simm_pow2_floor(left);
+    while ((left >= (pc98_simm_is_an(d) ? 0x00400000u : 0x00100000u)) && (d->simm_banks < d->simm_rows)) {
+        const uint32_t size = pc98_simm_pow2_floor(d, left);
 
         d->simm_bank_base[d->simm_banks] = base;
         d->simm_bank_size[d->simm_banks] = size;
@@ -3948,7 +3554,7 @@ pc98_simm_layout(pc98_mb_t *d)
 static void
 pc98_simm_set_flat(pc98_mb_t *d)
 {
-    for (unsigned n = 0; n < PC98_SIMM_ROWS; n++) {
+    for (unsigned n = 0; n < d->simm_rows; n++) {
         if (n < d->simm_banks) {
             d->simm_start[n] = (uint8_t) (d->simm_bank_base[n] >> 20);
             d->simm_end[n]   = (uint8_t) (((d->simm_bank_base[n] + d->simm_bank_size[n]) >> 20) - 1u);
@@ -3985,6 +3591,22 @@ pc98_simm_cg57_index(uint8_t lo, uint8_t a5)
     return 0x1000u + ((uint32_t) lo << 5) + ((uint32_t) (a5 & 0x0fu) << 1) + (((a5 >> 5) & 1u) ^ 1u);
 }
 
+static int pc98_onboard_ide_present(unsigned bank);
+
+/* Backup RAM index of byte off of the ESCD, for its first 1792 bytes: CG
+ * 5610h-567Fh lines 20h-2Fh (bank 0 offset 03EBh). */
+#define PC98_ESCD_LOW_SIZE 0x0700u
+#define PC98_ESCD_INDEX(off) (0x0200u + (((off) >> 4) << 5) + (((off) & 0x0fu) << 1))
+
+/* Have the ITF build the ESCD again: it does so when the length is 0. */
+static void
+pc98_escd_empty(pc98_mb_t *d)
+{
+    d->video->backup_ram[PC98_ESCD_INDEX(0u)] = 0x00u;
+    d->video->backup_ram[PC98_ESCD_INDEX(1u)] = 0x00u;
+    d->video->backup_ram_dirty                = true;
+}
+
 /*
  * On every reset the ITF (F800:0A3B) restores the row registers from the CG
  * backup RAM, unless CG 5772h line 27h is 00h, in which case it sizes the
@@ -3997,7 +3619,11 @@ pc98_simm_cg57_index(uint8_t lo, uint8_t a5)
  * not describe the current layout.
  *
  * The rows are saved as start/end pairs from 5772h line 28h: two rows in
- * 5772h, then four each in 5773h and 5774h from line 20h (F800:0A8C).
+ * 5772h, then four each in 5773h and 5774h from line 20h (F800:0A8C).  The
+ * saved end is exclusive.  The ITF sizes the first six rows only (F800:0C04),
+ * and a row that finds no DRAM is left empty, starting where the DRAM found
+ * so far ends.  With 2, 4, 8 or 16 MiB every row is empty and that start
+ * address is the only record of the size the rows were made for.
  */
 static void
 pc98_simm_check_saved(pc98_mb_t *d)
@@ -4009,10 +3635,10 @@ pc98_simm_check_saved(pc98_mb_t *d)
 
     if (!bram)
         return;
-    if (!bram[pc98_simm_cg57_index(0x72u, 0x27u)])
+    if (!bram[pc98_simm_cg57_index(d->simm_flag_lo, d->simm_flag_a5)])
         return; /* sizing already requested */
 
-    for (unsigned n = 0; n < PC98_SIMM_ROWS; n++) {
+    for (unsigned n = 0; n < d->simm_rows; n++) {
         const uint8_t start = bram[pc98_simm_cg57_index(lo, a5)];
         const uint8_t end   = bram[pc98_simm_cg57_index(lo, (uint8_t) (a5 + 2u))];
 
@@ -4021,6 +3647,9 @@ pc98_simm_check_saved(pc98_mb_t *d)
             const uint8_t last_mib = (uint8_t) (((d->simm_bank_base[n] + d->simm_bank_size[n]) >> 20) - 1u);
 
             if ((start != base_mib) || ((end != last_mib) && (end != (uint8_t) (last_mib + 1u))))
+                ok = 0;
+        } else if ((n == d->simm_banks) && (n < d->simm_sized_rows)) {
+            if ((start != (uint8_t) (mem_size >> 10)) || (end > start))
                 ok = 0;
         } else if ((start != 0x7eu) && (end > start))
             ok = 0;
@@ -4034,8 +3663,100 @@ pc98_simm_check_saved(pc98_mb_t *d)
 
     if (!ok) {
         pc98_log("[PC98] saved DRAM rows do not match %d KB, requesting sizing\n", mem_size);
-        bram[pc98_simm_cg57_index(0x72u, 0x27u)] = 0x00u;
-        d->video->backup_ram_dirty                = true;
+        bram[pc98_simm_cg57_index(d->simm_flag_lo, d->simm_flag_a5)] = 0x00u;
+        if (!pc98_simm_is_an(d))
+            pc98_escd_empty(d); /* it lists the memory ranges too */
+    }
+}
+
+/*
+ * The ITF lists the system board's own resources for plug and play in slot 0
+ * of the ESCD (F800:1D67-2192), which the backup RAM keeps.  It reuses the
+ * saved one on every boot, unless it is empty or the setup program was
+ * entered (F800:1D34).  On the real board only the setup program and the
+ * drives change those resources; here the configuration does too, and a
+ * saved ESCD went on reserving what was removed, or left out what was added:
+ *   - the 2nd CCU: 238h-23Fh (F800:1F5D) and IRQ 5 (F800:1E85), listed if the
+ *     setup program's item (bit 3 of CG 5620h line 0Ch) is set.  The ITF does
+ *     not look at the 063Dh strap here, and the menu hides the item when the
+ *     strap is clear, so first set the item to not used if COM4 is disabled;
+ *   - the built-in sound: its IRQ and DMA channel, 0F40h-0F49h and others
+ *     (F800:1E4E, 1F3B), listed if its codec answers and the setup program
+ *     has it enabled (bit 1 of CG 5620h line 04h clear);
+ *   - IRQ 9 (F800:1E43), listed if an onboard IDE bank has a device.
+ * Empty the ESCD if it does not match.  pc98_simm_check_saved() does so for
+ * the memory ranges.
+ */
+#define PC98_CG5620_LINE_04 0x0409u
+#define PC98_CG5620_LINE_0C 0x0419u
+
+static void
+pc98_escd_check_saved(pc98_mb_t *d)
+{
+    uint8_t *bram    = d->video ? d->video->backup_ram : NULL;
+    int      has_ccu = 0;
+    int      has_snd = 0;
+    int      has_ide = 0;
+
+    if (bram == NULL)
+        return;
+
+    if ((pc98_board_variant == PC98_VARIANT_XE10) && !pc98_has_ccu2() &&
+        (bram[PC98_CG5620_LINE_0C] != 0xffu) && (bram[PC98_CG5620_LINE_0C] & 0x08u)) {
+        bram[PC98_CG5620_LINE_0C] &= (uint8_t) ~0x08u;
+        d->video->backup_ram_dirty = true;
+    }
+
+#define ESCD_B(off) bram[PC98_ESCD_INDEX(off)]
+#define ESCD_W(off) ((unsigned) ESCD_B(off) | ((unsigned) ESCD_B((off) + 1u) << 8))
+    if ((ESCD_W(0u) == 0u) || (ESCD_B(2u) != 'A') || (ESCD_B(3u) != 'C') ||
+        (ESCD_B(4u) != 'F') || (ESCD_B(5u) != 'G'))
+        return; /* empty or never written: the ITF builds it */
+
+    /* Slot 0: its length, 10 more header bytes, then functions, each a word
+     * with the length of the rest, two bytes, the flags of the lists that
+     * follow (bit 1 memory, 2 IRQ, 3 DMA, 4 I/O ports) and those lists.  Bit
+     * 7 of an entry's first byte says that another entry follows. */
+    const unsigned slot_end = 12u + ESCD_W(12u);
+    unsigned       func     = 24u;
+
+    while ((slot_end <= PC98_ESCD_LOW_SIZE) && ((func + 5u) <= slot_end) && (ESCD_W(func) != 0u)) {
+        static const uint8_t entry_size[4] = { 7, 2, 2, 3 };
+        const unsigned       func_end      = func + 2u + ESCD_W(func);
+        const uint8_t        flags         = ESCD_B(func + 4u);
+        unsigned             pos           = func + 5u;
+
+        if (func_end > slot_end)
+            break;
+        for (unsigned list = 0; list < 4u; list++) {
+            int more = (flags >> (list + 1u)) & 1;
+
+            while (more && ((pos + entry_size[list]) <= func_end)) {
+                const uint8_t first = ESCD_B(pos);
+
+                if ((list == 1u) && ((first & 0x0fu) == 9u))
+                    has_ide = 1;
+                else if ((list == 3u) && (ESCD_W(pos + 1u) == 0x0238u))
+                    has_ccu = 1;
+                else if ((list == 3u) && (ESCD_W(pos + 1u) == 0x0f40u))
+                    has_snd = 1;
+                more = first & 0x80u;
+                pos += entry_size[list];
+            }
+        }
+        func = func_end;
+    }
+#undef ESCD_W
+#undef ESCD_B
+
+    const int want_ccu = !!(bram[PC98_CG5620_LINE_0C] & 0x08u);
+    const int want_snd = (sound_card_current[0] == SOUND_INTERNAL) && !(bram[PC98_CG5620_LINE_04] & 0x02u);
+    const int want_ide = pc98_onboard_ide_present(0) || pc98_onboard_ide_present(1);
+
+    if ((has_ccu != want_ccu) || (has_snd != want_snd) || (has_ide != want_ide)) {
+        pc98_log("[PC98] saved ESCD does not match the board (CCU %d/%d, sound %d/%d, IDE %d/%d), emptying it\n",
+                 has_ccu, want_ccu, has_snd, want_snd, has_ide, want_ide);
+        pc98_escd_empty(d);
     }
 }
 
@@ -4069,7 +3790,7 @@ pc98_simm_update(pc98_mb_t *d)
        the same RAM as the handlers, including during non-flat decoding. */
     for (unsigned n = 0; n < PC98_SIMM_EXEC_MAPS; n++) {
         mem_mapping_t *map = &d->simm_exec[n];
-        uint8_t *p = (decode && d->simm_fixed) ? pc98_simm_ptr(d, (n + 1u) << 20) : NULL;
+        uint8_t *p = (decode && (d->simm_fixed || !d->simm_reset)) ? pc98_simm_ptr(d, (n + 1u) << 20) : NULL;
 
         if (p) {
             if (map->exec != p)
@@ -4149,7 +3870,7 @@ pc98_simm_in(uint16_t port, void *priv)
 
     if (port == 0x0530)
         return d->simm_index;
-    if (row >= PC98_SIMM_ROWS)
+    if (row >= d->simm_rows)
         return 0xffu;
     return (d->simm_index & 0x80u) ? d->simm_end[row] : d->simm_start[row];
 }
@@ -4164,7 +3885,7 @@ pc98_simm_out(uint16_t port, uint8_t val, void *priv)
         d->simm_index = val;
         return;
     }
-    if (row >= PC98_SIMM_ROWS)
+    if (row >= d->simm_rows)
         return;
     if (d->simm_index & 0x80u)
         d->simm_end[row] = val;
@@ -4178,6 +3899,21 @@ static int
 a20_has_f6(const pc98_model_t model)
 {
     return PC98_MODEL_IS_486(model) || (model == PC98_MODEL_DA);
+}
+
+static uint32_t
+pc98_fdd_ready_delay_us(const pc98_model_t model)
+{
+    /* Above 20 MHz, the PC-9801DA BIOS finishes its motor-on wait and polls
+     * drive 1 READY before the 400 ms two-revolution spin-up delay expires,
+     * falling through to drive 2. On real PC-9821Xe10 hardware the ready-change
+     * interrupt arrives 95-534 us after motor-on (MiSTer_PC9821 probe
+     * XAUTO*-XE10-FDPORT.TXT, row MC4). Keep other models on the default delay
+     * until they are regression-tested. */
+    if (model == PC98_MODEL_DA)
+        return 500u;
+
+    return 0u;
 }
 
 static uint8_t
@@ -4202,7 +3938,7 @@ a20_out(uint16_t port, uint8_t val, void *priv)
     pc98_mb_t *d = priv;
 
     /* F2h opens A20 on all models. On the DA and 486 boards, F6h additionally
-     * accepts 02h (open) / 03h (mask); other values have no effect. */
+     * accepts 02h (open) / 03h (mask). The DA-37 decodes 04h/44h separately. */
     if (port == 0xf2) {
         mem_a20_alt = 2;
         mem_a20_recalc();
@@ -4244,16 +3980,30 @@ pc98_i486_cpu_mode_in(uint16_t port, void *priv)
 static void
 pc98_cpu_reset_out(uint16_t port, uint8_t val, void *priv)
 {
-#if PC98_LOG_ENABLED
     pc98_mb_t *d = (pc98_mb_t *) priv;
-#endif
-    (void) priv;
     (void) port;
-    (void) val;
+
+    /* VX ITFs write 00h for the 286 and 07h for the V30. Undocumented
+     * 9801/9821 (io_cpu.txt) maps write bit 0 to read bit 1 and suggests
+     * bit 2 selects the refresh mode. Latch the request across CPU reset
+     * without switching the running CPU core or changing DRAM timing. */
+    if (d->model == PC98_MODEL_VX)
+        d->vx_f0_mode = (uint8_t) (((val & 1u) << 1) | (val & 4u));
+
+    pc9801_video_memsw_commit(d->video_dev);
+    d->bx4_cpu_mode_reset = 0;
 
     pc98_log("[PC98] CPU reset via F0h (SHUT0=%u SHUT1=%u)\n",
           !!(d->sys_port_c & PC98_SYS_C_SHUT0),
           !!(d->sys_port_c & PC98_SYS_C_SHUT1));
+
+    /* With SHUT0 set the reset is a restart rather than a return from
+     * protected mode, and the firmware boots from scratch.  The onboard IDE
+     * BIOS then expects its drives in their power-on state (see
+     * pc9821ap_ide_restart()); the protected-mode returns all clear SHUT0
+     * first, and they must leave the drives alone. */
+    if (d->sys_port_c & PC98_SYS_C_SHUT0)
+        pc9821ap_ide_restart();
 
 #if PC98_LOG_ENABLED
     /* The ITF sizes extended memory by walking a protected-mode descriptor
@@ -4361,6 +4111,22 @@ pc98_onboard_ide_present(unsigned bank)
     return 0;
 }
 
+/* Register 91h bit 0 enables the PC-9821Xe10's 2nd CCU, as bit 0 of 81h does
+ * the RS-232C.  The ITF clears it (F800:4A00) when the setup program's "2nd
+ * CCU" item is set to not use it (CG 5620h line 0Ch bit 3); the UART then
+ * answers no port and drives no interrupt.  F800:0E91h still reports the CCU
+ * as fitted: the ITF takes that from the 063Dh strap alone. */
+static void
+pc98_ccu2_update(pc98_mb_t *d)
+{
+    if (d->ccu2 == NULL)
+        return;
+    if (d->mbcfg_regs[0x91] & 1u)
+        serial_setup(d->ccu2, 0x0238, 5);
+    else
+        serial_setup(d->ccu2, 0x0000, 0xff);
+}
+
 static uint8_t
 pc98_mbcfg_in(uint16_t port, void *priv)
 {
@@ -4389,6 +4155,8 @@ pc98_mbcfg_out(uint16_t port, uint8_t val, void *priv)
     d->mbcfg_regs[d->mbcfg_index] = val;
     if (d->mbcfg_index == 0x81u)
         pc98_rs_recalc_irq(d);
+    else if (d->mbcfg_index == 0x91u)
+        pc98_ccu2_update(d);
 }
 
 static uint8_t
@@ -4451,6 +4219,18 @@ pc98_cpu_itf_in(uint16_t port, void *priv)
     pc98_mb_t *d = (pc98_mb_t *) priv;
     (void) port;
 
+    /* APC ITF F800:128A tests bit 0 after a RAM write. Assume standard
+     * onboard RAM (bits 3 and 0) and leave the unverified high bits clear. */
+    if (d->model == PC98_MODEL_VX)
+        return 0x09 | d->vx_f0_mode;
+
+    /* A DA with the DA-35 interface but no drive reads C9h in DOS.
+     * The DA ITF (F800:185B) tests active-low internal SASI (bit 5)
+     * and SCSI (bit 6) presence. The optional DA-37 pulls bit 6 low
+     * through its own port handler. C-Bus cards do not change these signals. */
+    if (d->model == PC98_MODEL_DA)
+        return 0xe9;
+
     /* BX4: bits 5 and 6 are active-low drive presence for the two IDE banks
      * (0432h).  ITF F800:19DF turns them into the IDE BIOS's drive bitmap
      * (bit 5 -> bit 0, bank 0's master; bit 6 -> bit 2, bank 1's master) and
@@ -4496,11 +4276,9 @@ pc98_install_io(pc98_mb_t *d)
         }
     }
 
-    /* Printer PPI even, keyboard USART odd. */
+    /* Printer PPI even. */
     for (uint16_t p = 0x40; p <= 0x46; p += 2)
         io_sethandler(p, 1, ppi_prn_in, NULL, NULL, ppi_prn_out, NULL, NULL, d);
-    io_sethandler(0x41, 1, usart_kbd_in, NULL, NULL, usart_kbd_out, NULL, NULL, d);
-    io_sethandler(0x43, 1, usart_kbd_in, NULL, NULL, usart_kbd_out, NULL, NULL, d);
 
     io_sethandler(0x20, 1, NULL, NULL, NULL, rtc_out, NULL, NULL, d);
     if (PC98_MODEL_IS_486(d->model)) {
@@ -4532,12 +4310,9 @@ pc98_install_io(pc98_mb_t *d)
     io_sethandler(0xcc, 1, fdc_in, NULL, NULL, fdc_out, NULL, NULL, d);
     io_sethandler(0x04be, 1, fdc_in, NULL, NULL, fdc_out, NULL, NULL, d);
 
-    if (PC98_MODEL_IS_486(d->model)) {
-        io_sethandler(0xf0, 1, pc98_cpu_itf_in, NULL, NULL, pc98_cpu_reset_out, NULL, NULL, d);
-        if (d->model == PC98_MODEL_BX4)
-            io_sethandler(0xf1, 1, NULL, NULL, NULL, pc98_ide_f1_out, NULL, NULL, d);
-    } else
-        io_sethandler(0xf0, 1, NULL, NULL, NULL, pc98_cpu_reset_out, NULL, NULL, d);
+    io_sethandler(0xf0, 1, pc98_cpu_itf_in, NULL, NULL, pc98_cpu_reset_out, NULL, NULL, d);
+    if (d->model == PC98_MODEL_BX4)
+        io_sethandler(0xf1, 1, NULL, NULL, NULL, pc98_ide_f1_out, NULL, NULL, d);
 
     io_sethandler(0xf2, 1, a20_in, NULL, NULL, a20_out, NULL, NULL, d);
     if (d->model != PC98_MODEL_VX)
@@ -4579,12 +4354,17 @@ pc98_install_io(pc98_mb_t *d)
                           pc98_bx4_clock_ctrl_out, NULL, NULL, d);
             io_sethandler(0x0534, 1, pc98_bx4_cpu_mode_in, NULL, NULL,
                           pc98_bx4_cpu_mode_out, NULL, NULL, d);
+            hlt_hook      = pc98_bx4_hlt;
+            hlt_hook_priv = d;
             io_sethandler(0x063d, 1, pc98_bx4_strap_in, NULL, NULL, NULL, NULL, NULL, d);
             io_sethandler(0x063e, 2, pc98_bx4_063x_in, NULL, NULL, pc98_bx4_063x_out, NULL, NULL, d);
             io_sethandler(0x0140, 15, pc98_xprn_in, NULL, NULL, pc98_xprn_out, NULL, NULL, d);
             io_sethandler(0x18f0, 4, pc98_bx4_cfg_in, pc98_bx4_cfg_inw, NULL,
                           pc98_bx4_cfg_out, pc98_bx4_cfg_outw, NULL, d);
         }
+    }
+    if ((d->model == PC98_MODEL_AP2) && (pc98_board_variant == PC98_VARIANT_AN)) {
+        io_sethandler(0x0530, 2, pc98_simm_in, NULL, NULL, pc98_simm_out, NULL, NULL, d);
     }
     io_sethandler(0x0439, 1, dma_access_ctrl_in, NULL, NULL,
                   dma_access_ctrl_out, NULL, NULL, d);
@@ -4626,9 +4406,13 @@ void
 pc98_mb_reset(void *priv)
 {
     pc98_mb_t *d = (pc98_mb_t *) priv;
+    pc9801_video_memsw_commit(d->video_dev);
     d->sdip_bank = d->display_frequency = 0;
+    if (d->model == PC98_MODEL_VX)
+        d->vx_f0_mode = (cpu_s && (cpu_s->cpu_type < CPU_286)) ? 0x06 : 0x00;
     d->bx4_clock_ctrl[0] = d->bx4_clock_ctrl[1] = 0;
-    d->bx4_cpu_mode = 0;
+    d->bx4_cpu_mode       = 0;
+    d->bx4_cpu_mode_reset = 0;
     d->bx4_063f     = 0x6c;
     d->xprn_mode   = 0x00;
     d->xprn_ecp[0] = 0xff;
@@ -4654,6 +4438,7 @@ pc98_mb_reset(void *priv)
     d->mbcfg_regs[0xa2] = 0x01;
     d->mbcfg_regs[0xb1] = 0x01;
     d->mbcfg_regs[0xb2] = 0x01;
+    pc98_ccu2_update(d);
     d->b00_index        = 0;
     memset(d->b00_regs, 0, sizeof(d->b00_regs));
     d->b00_regs[0x69] = (sound_card_current[0] == SOUND_INTERNAL) ? 0x30u : 0x38u;
@@ -4664,6 +4449,13 @@ pc98_mb_reset(void *priv)
          * until the ITF writes the first row register. */
         d->simm_index = 0;
         d->simm_reset = 1;
+        pc98_simm_set_flat(d);
+        pc98_simm_update(d);
+    } else if (pc98_simm_is_an(d)) {
+        /* The An has no DRAM below the rows; its ITF writes each row before
+         * probing it, so start from the rows the layout implies. */
+        d->simm_index = 0;
+        d->simm_reset = 0;
         pc98_simm_set_flat(d);
         pc98_simm_update(d);
     }
@@ -4696,7 +4488,6 @@ pc98_mb_reset(void *priv)
     d->fdc_3mode_dev_sel = 2;
     d->fdc_3mode_144[0]  = 0;
     d->fdc_3mode_144[1]  = 0;
-    d->fdc_3mode_set[0]  = d->fdc_3mode_set[1] = 0;
     d->nmi_ff            = 0;
     picintc((1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 10) | (1u << 11));
     /* Power-on state: both shutdown flags inactive, so the reset entry point
@@ -4708,12 +4499,14 @@ pc98_mb_reset(void *priv)
     d->cal_irq_ctrl = 0;
     picintc(1u << 15);
     pc98_rtc_reset(&d->rtc);
+    d->rtc_tp_cur_ns = 0;
+    timer_disable(&d->rtc_tp_timer);
     d->rs_irq_mask = d->rs_irq_pending = 0;
     d->rs_ext_irq_ctrl = d->rs_ext_ctrl = d->rs_fcr = d->rs_vfast = 0;
     d->rs_iir_toggle = d->rs_msr_delta = d->rs_sig_irq_latched = 0;
     d->rs_msr_prev = pc98_rs_modem_bits_active(d);
     pc98_rs_update_clock(d);
-    pc98_kbd_clear(d);
+    pc98_kbd_reset(d->kbd);
     for (uint8_t ch = 0; ch < 4; ch++) {
         dma[ch].page_h = 0;
         dma_set_pc98_autoinc(ch, 0);
@@ -4785,6 +4578,10 @@ void
 pc98_mb_close(void *priv)
 {
     pc98_mb_t *d = (pc98_mb_t *) priv;
+    if (hlt_hook_priv == d) {
+        hlt_hook      = NULL;
+        hlt_hook_priv = NULL;
+    }
     speaker_set_pc98_state(0, 0);
     if (PC98_MODEL_IS_486(d->model) || (d->model == PC98_MODEL_DA))
         pc98_sdip_save(d);
@@ -4795,16 +4592,13 @@ pc98_mb_close(void *priv)
     if (ram != NULL && phys_ip < (uint32_t) mem_size * 1024u)
         pc98_hexdump("CS:IP bytes", phys_ip, 16u);
 #endif
-    keyboard_set_input_handler(NULL, NULL);
     timer_disable(&d->seek_irq_timer[0]);
     timer_disable(&d->seek_irq_timer[1]);
     timer_disable(&d->ready_poll_timer);
     timer_disable(&d->mouse_timer);
-    timer_disable(&d->kbd_timer);
+    timer_disable(&d->rtc_tp_timer);
     if (mouse_type == MOUSE_TYPE_INTERNAL)
         mouse_set_poll(NULL, NULL);
-    free(d->kbd_fifo);
-    thread_close_mutex(d->kbd_lock);
     pc98_baud_mb = NULL;
     free(d);
 }
@@ -4815,12 +4609,6 @@ pc98_mb_init(const device_t *info)
     pc98_mb_t *d = (pc98_mb_t *) calloc(1, sizeof(*d));
     if (!d)
         return NULL;
-    d->kbd_lock = thread_create_mutex();
-    /* No host key is down at power-on; resets keep this state. */
-    memset(d->host_code, 0xff, sizeof(d->host_code));
-    d->kbd_repeat_scan     = 0xffff;
-    d->kbd_repeat_delay_ms = 500;
-    d->kbd_repeat_rate_ms  = 60;
 
     /* The clock's battery-backed time goes in the machine's NVR file; the
      * core's one-second timer runs the internal clock it reads. */
@@ -4850,8 +4638,7 @@ pc98_mb_init(const device_t *info)
     timer_add(&d->ready_poll_timer, pc98_fdc_ready_poll, d, 0);
     timer_set_delay_u64(&d->ready_poll_timer, 1000ULL * TIMER_USEC);
     timer_add(&d->mouse_timer, pc98_mouse_tick, d, 0);
-    timer_add(&d->kbd_timer, pc98_kbd_tick, d, 0);
-    timer_set_delay_u64(&d->kbd_timer, (uint64_t) (PC98_KBD_BYTE_US * TIMER_USEC));
+    timer_add(&d->rtc_tp_timer, pc98_rtc_tp_tick, d, 0);
     if (mouse_type == MOUSE_TYPE_INTERNAL) {
         mouse_set_buttons(2);
         mouse_set_poll(pc98_mouse_poll, d);
@@ -4869,12 +4656,17 @@ pc98_mb_init(const device_t *info)
     d->video     = pc9801_video_get_core(d->video_dev);
     d->model     = pc9801_video_get_model(d->video_dev);
     pc98_configure_ram_map(d->model);
-    if (d->model == PC98_MODEL_BX4) {
+    if ((d->model == PC98_MODEL_BX4) || pc98_simm_is_an(d)) {
+        uint32_t simm_base;
+
         pc98_simm_layout(d);
+        simm_base = (d->simm_fixed > 0x00100000u) ? d->simm_fixed : 0x00100000u;
         pc98_simm_set_flat(d);
         pc98_simm_check_saved(d);
+        if (d->model == PC98_MODEL_BX4)
+            pc98_escd_check_saved(d);
         d->simm_decoding = -1;
-        mem_mapping_add(&d->simm_map, d->simm_fixed, PC98_SIMM_TOP - d->simm_fixed,
+        mem_mapping_add(&d->simm_map, simm_base, PC98_SIMM_TOP - simm_base,
                         pc98_simm_rb, pc98_simm_rw, pc98_simm_rl,
                         pc98_simm_wb, pc98_simm_ww, pc98_simm_wl,
                         NULL, 0, d);
@@ -4886,7 +4678,6 @@ pc98_mb_init(const device_t *info)
             mem_mapping_disable(&d->simm_exec[n]);
         }
     }
-    d->host_keyboard_layout = machine_get_config_int("host_keyboard_layout");
     /* VX factory DIP defaults.  In particular SW2 bit 1 must be 1: a zero
      * selects Terminal Mode and the firmware intentionally avoids the normal
      * local display path.  SW1 bit 0 selects the normal PC-98 24 kHz display.
@@ -4953,17 +4744,10 @@ pc98_mb_init(const device_t *info)
     d->ppi_quiet = 0;
     d->ppi_mouse.output[2] = 0x10;
 
-    /* The keyboard 8251 is board-owned (no COM port); the keyboard device on
-     * its endpoint digests the guest's commands. */
-    d->usart_kbd = device_add_params(&i8251_device, (void *) 0xff);
-    i8251_set_status_callbacks(d->usart_kbd, d, pc98_kbd_rxrdy, NULL, NULL);
-
-    const serial_device_t kbd_sd = {
-        .control_callback = pc98_kbd_control,
-        .dev_write        = pc98_kbd_dev_write,
-        .priv             = d
-    };
-    serial_endpoint_attach_device(i8251_endpoint(d->usart_kbd), &kbd_sd);
+    const uintptr_t kbd_params =
+        (PC98_MODEL_IS_486(d->model) ? PC98_KBD_CFG_486 : 0u) |
+        ((d->model == PC98_MODEL_BX4) ? PC98_KBD_CFG_119 : 0u);
+    d->kbd = (pc98_kbd_t *) device_add_params(&keyboard_pc98_device, (void *) kbd_params);
     /* RS-232C runs the shared 8251 core on the COM1 slot: the port table hands
      * the endpoint its chardev and PIT channel 2 sets the baud clock.  The
      * chip is kept when COM1 is disabled so the board code needs no special
@@ -4972,33 +4756,33 @@ pc98_mb_init(const device_t *info)
     d->usart_rs   = device_add_params(&i8251_device, (void *) 0);
     i8251_set_status_callbacks(d->usart_rs, d, pc98_rs_line, pc98_rs_line, pc98_rs_line);
 
-    /* COM2 and COM3 are the two channels of a PC-9861K expansion board;
-     * the board is fitted while either is enabled. */
-    {
-        uint32_t board = 0;
-
-        if (com_ports[1].enabled)
-            board |= PC9861K_CFG(0, machine_get_config_int("pc9861k_ch2_irq"), machine_get_config_int("pc9861k_ch2_baud"));
-        if (com_ports[2].enabled)
-            board |= PC9861K_CFG(1, machine_get_config_int("pc9861k_ch3_irq"), machine_get_config_int("pc9861k_ch3_baud"));
-        if (board != 0)
-            device_add_params(&pc9861k_device, (void *) (uintptr_t) board);
-    }
+    /* COM2 and COM3 are the two channels of the PC-9861K board selected
+     * with the Serial Board option. A fitted board decodes both channels,
+     * as the real one does: Windows 95's detection (SYSDETMG DetectCOM2COM3)
+     * finds the board through channel 2 and then registers channel 3 as
+     * well, with the IRQ read from its jumper bits at 0B2h. With channel 3
+     * undecoded, 0B2h read FFh, which put it on INT6 (IRQ 13) over the bus
+     * mouse. A disabled slot leaves its channel with nothing attached. */
+    const device_t *serial_board = (serial_board_type > 0 && serial_board_type < serial_board_get_ndev())
+                                       ? serial_board_get_device(serial_board_type) : NULL;
+    if ((serial_board == &pc9861k_device) && device_is_valid(serial_board, machine))
+        device_add(&pc9861k_device);
 
     /* The PC-9821Xe10's 2nd CCU, on the COM4 slot: a 16550 at 238h-23Fh on
      * INT1 (IRQ 5).  Its ITF programs that UART (F800:42BB: LCR 80h, divisor
      * 0060h, LCR, MCR, IER), and SETUP refuses the 2nd CCU while the built-in
      * sound uses INT1 (MiSTer PC-9821 core, docs/bios-setup.md, BANK3@206Fh).
-     * The BX4's strap hides it, so the BX4 has none. */
-    if ((d->model == PC98_MODEL_BX4) && (pc98_board_variant == PC98_VARIANT_XE10) && com_ports[3].enabled) {
+     * The BX4's strap hides it, so the BX4 has none, and so does the Xe10's
+     * when COM4 is disabled (pc98_bx4_strap_in()). */
+    if ((d->model == PC98_MODEL_BX4) && pc98_has_ccu2()) {
         serial_set_next_inst(3); /* the COM4 slot, not the 8251's COM1 */
-        serial_t *ccu2 = device_add_inst(&ns16550_device, 4);
-        serial_setup(ccu2, 0x0238, 5);
+        d->ccu2 = device_add_inst(&ns16550_device, 4); /* pc98_mb_reset() maps it */
     }
 
-    /* Genuine PC-98 interrupt/DMA decoders.  These functions are supplied by
-     * the small core patches installed by apply_to_upd7220_code.py. */
-    pic_init_pc98();
+    /* PC-98 interrupt/DMA decoders. The Xe10 reads FFh at 04h, 06h, 0Ch
+     * and 0Eh (MiSTer_PC9821 docs/probes/PORTS.TXT). Assume the same
+     * read behavior on the BX4. */
+    pic_init_pc98(d->model != PC98_MODEL_BX4);
     dma_init_pc98();
 
     const uint8_t cpu_requires_fast_pit = (is486 || (!is286 && is8086 && cpu_s && (cpu_s->rspeed >= 8000000))) && !cpu_16bitbus;
@@ -5018,11 +4802,12 @@ pc98_mb_init(const device_t *info)
     d->fdc = (fdc_t *) device_add(&fdc_pc98_device);
     fdc_set_irq(d->fdc, PC98_FDC_IRQ);
     fdc_set_dma_ch(d->fdc, PC98_FDC_DMA);
+    const uint32_t ready_delay_us = pc98_fdd_ready_delay_us(d->model);
+    for (int i = 0; i < 4; i++)
+        fdd_set_ready_delay_us(d->fdc->fdd[i], ready_delay_us);
     /* pc98_mb_reset() below establishes the DOR through the core's own path. */
 
     pc98_install_io(d);
-    keyboard_scan = 1;
-    keyboard_set_input_handler(pc98_keyboard_host, d);
     pc98_mb_reset(d);
     return d;
 }
