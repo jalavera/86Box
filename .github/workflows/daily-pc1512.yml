@@ -194,7 +194,20 @@ jobs:
       - name: Install macOS dependencies
         if: matrix.platform == 'macos'
         run: |
-          brew install sdl3 rtmidi openal-soft fluidsynth readline libslirp vde libserialport vulkan-headers zstd libarchive qt@5
+          packages=(sdl3 rtmidi openal-soft fluidsynth readline libslirp vde libserialport vulkan-headers zstd libarchive qt@5)
+
+          if ! brew install "${packages[@]}"; then
+            # The macOS Intel runner can contain a pre-existing idle3.15
+            # executable that conflicts with Homebrew's python@3.15 link.
+            # Repair only that specific formula link, then retry installation.
+            if [[ "$(uname -m)" == "x86_64" ]] && brew list --versions python@3.15 >/dev/null 2>&1; then
+              brew link --overwrite python@3.15
+              brew install "${packages[@]}"
+            else
+              echo "Homebrew dependency installation failed; no known Intel Python-link conflict to repair." >&2
+              exit 1
+            fi
+          fi
 
       - name: Prepare Windows MSYS2
         if: matrix.platform == 'windows'
