@@ -104,8 +104,13 @@ jobs:
             fi
             while IFS= read -r path; do
               [[ -z "$path" ]] && continue
-              git checkout "$BASE_SHA" -- "$path"
-              git add -- "$path"
+              if git cat-file -e "$BASE_SHA:$path" 2>/dev/null; then
+                git checkout "$BASE_SHA" -- "$path"
+                git add -- "$path"
+              else
+                # Deleted in this fork but modified upstream: keep it deleted.
+                git rm -q -f -- "$path"
+              fi
             done <<< "$conflicts"
             git commit --no-edit
           fi
