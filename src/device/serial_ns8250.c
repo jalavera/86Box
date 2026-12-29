@@ -274,9 +274,10 @@ serial_receive_timer(void *priv)
     }
 
     /* The modem status lines do not change thousands of times a second, and
-       querying them is not free on every host. */
+       querying them is not free on every host. Diagnostic loopback disconnects
+       them from the MSR, so what is plugged in must not overwrite it. */
     dev->status_divider++;
-    if ((dev->ep.be != NULL) && (dev->ep.be->status != NULL) && !(dev->status_divider & 0x3f))
+    if (!(dev->mctrl & 0x10) && (dev->ep.be != NULL) && (dev->ep.be->status != NULL) && !(dev->status_divider & 0x3f))
         serial_poll_status(dev);
 
     if (dev->fifo_enabled) {
@@ -1328,6 +1329,12 @@ void
 serial_standalone_init(void)
 {
     const device_t *uart = serial_board_get_uart(serial_board_type);
+
+    if ((serial_board_get_device(serial_board_type) == &robotron_ask_device) &&
+        device_is_valid(&robotron_ask_device, machine)) {
+        device_add(&robotron_ask_device);
+        return;
+    }
 
     if ((uart == NULL) || !device_is_valid(serial_board_get_device(serial_board_type), machine))
         return;

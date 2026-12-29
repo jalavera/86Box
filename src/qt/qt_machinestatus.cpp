@@ -343,18 +343,22 @@ PixmapSetEmptyActive::load(const QIcon &icon)
 }
 }
 
-/* A board LED: a lit or dark green lamp. */
+/* A board LED: a lit or dark lamp in the machine's colour. */
 static QPixmap
-boardLedPixmap(bool on)
+boardLedPixmap(bool on, uint32_t color)
 {
-    QPixmap  pixmap(pixmap_size);
-    QPainter painter;
+    QPixmap      pixmap(pixmap_size);
+    QPainter     painter;
+    const QColor lit(static_cast<int>((color >> 16) & 0xff),
+                     static_cast<int>((color >> 8) & 0xff),
+                     static_cast<int>(color & 0xff));
+    const QColor dark = lit.darker(300);
 
     pixmap.fill(Qt::transparent);
     painter.begin(&pixmap);
+    painter.setBrush(on ? lit : dark);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setPen(QPen(QColor(0x20, 0x20, 0x20), 1));
-    painter.setBrush(on ? QColor(0x40, 0xe0, 0x40) : QColor(0x20, 0x48, 0x20));
     painter.drawEllipse(QRectF(3.5, 3.5, pixmap_size.width() - 7, pixmap_size.height() - 7));
     painter.end();
 
@@ -362,15 +366,12 @@ boardLedPixmap(bool on)
 }
 
 struct MachineStatus::States {
-    Pixmaps pixmaps;
-    QPixmap board_led_on;
-    QPixmap board_led_off;
+    Pixmaps                            pixmaps;
+    std::array<QPixmap, BOARD_LED_MAX> board_led_on;
+    std::array<QPixmap, BOARD_LED_MAX> board_led_off;
 
     States(QObject *parent)
     {
-        board_led_on  = boardLedPixmap(true);
-        board_led_off = boardLedPixmap(false);
-
         pixmaps.cartridge.load(QIcon(":/settings/qt/icons/cartridge.ico"));
         pixmaps.cassette.load(QIcon(":/settings/qt/icons/cassette.ico"));
         pixmaps.floppy_disabled.normal                  = QIcon(":/settings/qt/icons/floppy_disabled.ico").pixmap(pixmap_size);
@@ -410,7 +411,7 @@ struct MachineStatus::States {
            drive shows a stick (the mass storage adapter has its own disk
            icon), an empty USB port a socket. */
         for (int i = 0; i < USB_SLOTS; i++)
-            pixmaps.usb[i].load(QIcon(QString(":/settings/qt/icons/%1.ico").arg(usb_slot_internal_name(i))));
+            pixmaps.usb[i].load(QIcon(QString(":/settings/qt/icons/%1.ico").arg(usb_slot_is_hub(i) ? "usb_hub_4port" : usb_slot_internal_name(i))));
         pixmaps.usb_flash.load(QIcon(":/settings/qt/icons/usb_flash.ico"));
         pixmaps.usb_port.load(QIcon(":/settings/qt/icons/usb_port.ico"));
         pixmaps.usb_active.load(QIcon(":/settings/qt/icons/usb_port.ico"));
@@ -485,7 +486,7 @@ struct MachineStatus::States {
 
     /* The USB icon's menu lists every working port by its own submenu from
        the Media menu, in port order, with a separator where the ports go
-       from the board to a PCI card or a hub. It is made each time it opens,
+       from the board to a PCI card. It is made each time it opens,
        as ports switch on and off and devices come and go. */
     void popupUsbMenu(QPoint pos)
     {
@@ -501,9 +502,12 @@ struct MachineStatus::States {
             QMenu *menu = MediaMenu::ptr->usbPortMenus[k];
             MediaMenu::ptr->usbPortUpdateMenu(k);
             setUsbPortIcon(menu, ports[k]);
-            if ((where >= 0) && (ports[k].where != where))
-                usbMenu->addSeparator();
-            where = ports[k].where;
+            /* A hub's ports stay with the port it is in. */
+            if (ports[k].where != USB_PORT_ON_HUB) {
+                if ((where >= 0) && (ports[k].where != where))
+                    usbMenu->addSeparator();
+                where = ports[k].where;
+            }
             usbMenu->addMenu(menu);
         }
         if (!usbMenu->isEmpty())
@@ -652,7 +656,7 @@ MachineStatus::hasAnySCSI()
 bool
 MachineStatus::pcmciaHasSCSI()
 {
-    if (!pcmcia_enabled)
+    if (pcmcia_controller_type == PCMCIA_CONTROLLER_NONE)
         return false;
     for (int s = 0; s < PCMCIA_SOCKETS; s++) {
         if (pcmcia_card_is_scsi(pcmcia_card_type[s]))
@@ -783,7 +787,7 @@ MachineStatus::iterateNIC(const std::function<void(int)> &cb)
     }
     /* A PC network card: its socket's link, after the Network settings' four. */
     for (int s = 0; s < PCMCIA_SOCKETS; s++) {
-        if (pcmcia_enabled && pcmcia_card_is_network(pcmcia_card_type[s]))
+        if ((pcmcia_controller_type != PCMCIA_CONTROLLER_NONE) && pcmcia_card_is_network(pcmcia_card_type[s]))
             cb(NET_CARD_MAX + s);
     }
 }
@@ -878,6 +882,7 @@ MachineStatus::refreshIcons()
             d->setUsbPortIcon(menu, ports[k]);
             on = on || shown;
         }
+        MediaMenu::ptr->updateSeparators();
         if (d->usb->isHidden() == on)
             d->usb->setHidden(!on);
     }
@@ -886,7 +891,7 @@ MachineStatus::refreshIcons()
     for (size_t i = 0; i < BOARD_LED_MAX; i++) {
         if (d->board_leds[i] && (d->board_led_shown[i] != board_led_get(i))) {
             d->board_led_shown[i] = board_led_get(i);
-            d->board_leds[i]->setPixmap(d->board_led_shown[i] ? d->board_led_on : d->board_led_off);
+            d->board_leds[i]->setPixmap(d->board_led_shown[i] ? d->board_led_on[i] : d->board_led_off[i]);
         }
     }
 
@@ -1396,9 +1401,12 @@ MachineStatus::refresh(QStatusBar *sbar)
     }
 
     for (int i = 0; i < board_led_count(); i++) {
+        const uint32_t color  = board_led_get_color(i);
+        d->board_led_on[i]    = boardLedPixmap(true, color);
+        d->board_led_off[i]   = boardLedPixmap(false, color);
         d->board_leds[i]      = std::make_unique<QLabel>();
         d->board_led_shown[i] = board_led_get(i);
-        d->board_leds[i]->setPixmap(d->board_led_shown[i] ? d->board_led_on : d->board_led_off);
+        d->board_leds[i]->setPixmap(d->board_led_shown[i] ? d->board_led_on[i] : d->board_led_off[i]);
         d->board_leds[i]->setToolTip((board_led_count() > 1) ? tr("Board LED %1").arg(i + 1) : tr("Board LED"));
         sbar->addWidget(d->board_leds[i].get());
     }
@@ -1406,7 +1414,7 @@ MachineStatus::refresh(QStatusBar *sbar)
     /* The PC Card icon, while a PC Card controller is fitted: a click opens
        the sockets' menu. */
     d->pccard.reset();
-    if (pcmcia_enabled && pcCardMenu) {
+    if ((pcmcia_controller_type != PCMCIA_CONTROLLER_NONE) && pcCardMenu) {
         d->pccard = std::make_unique<ClickableLabel>();
         connect(d->pccard.get(), &ClickableLabel::clicked, this, [this](QPoint pos) {
             QMenu *m = this->pcCardMenu->menu();
@@ -1471,8 +1479,8 @@ MachineStatus::getMessage()
 void
 MachineStatus::updateTip(int tag)
 {
-    int category = tag & 0xfffffff0;
-    int item     = tag & 0xf;
+    int category = tag & ~SB_INDEX_MASK;
+    int item     = tag & SB_INDEX_MASK;
     if (!MediaMenu::ptr)
         return;
     switch (category) {

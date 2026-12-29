@@ -2398,6 +2398,13 @@ execvx0_0f(void)
     }
 }
 
+static int32_t
+imul_operand(uint16_t value)
+{
+    /* Sign-extend a word without an out-of-range signed conversion. */
+    return (int32_t) (value ^ 0x8000) - 0x8000;
+}
+
 static void
 execvx0_6x(uint16_t *jump)
 {
@@ -2501,8 +2508,8 @@ execvx0_6x(uint16_t *jump)
             read_ea(0, 16);
             immediate = biu_pfq_fetchw();
 
-            templ = ((int) cpu_data) * ((int) immediate);
-            if ((templ >> 15) != 0 && (templ >> 15) != -1)
+            templ = imul_operand(cpu_data) * imul_operand(immediate);
+            if (templ < INT16_MIN || templ > INT16_MAX)
                 cpu_state.flags |= C_FLAG | V_FLAG;
             else
                 cpu_state.flags &= ~(C_FLAG | V_FLAG);
@@ -2518,12 +2525,11 @@ execvx0_6x(uint16_t *jump)
         case 0x6b:    /* IMUL reg16,reg16/mem16,imm8 */
             read_ea(0, 16);
             immediate = biu_pfq_fetchb();
-            immediate = geteaw();
             if (immediate & 0x80)
                 immediate |= 0xff00;
 
-            templ = ((int) cpu_data) * ((int) immediate);
-            if ((templ >> 15) != 0 && (templ >> 15) != -1)
+            templ = imul_operand(cpu_data) * imul_operand(immediate);
+            if (templ < INT16_MIN || templ > INT16_MAX)
                 cpu_state.flags |= C_FLAG | V_FLAG;
             else
                 cpu_state.flags &= ~(C_FLAG | V_FLAG);
