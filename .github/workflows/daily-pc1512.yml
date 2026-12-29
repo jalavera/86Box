@@ -10,7 +10,7 @@ on:
         default: false
         type: boolean
   schedule:
-    # Check daily; publish only after at least 168 hours since the latest release.
+    # Check daily; publish every three days (at least 60 hours since the latest release).
     - cron: "17 3 * * *"
 
 permissions:
@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   schedule-gate:
-    name: Check seven-day build interval
+    name: Check three-day build interval
     runs-on: ubuntu-latest
     outputs:
       run_build: ${{ steps.gate.outputs.run_build }}
@@ -40,7 +40,8 @@ jobs:
 
           if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
             # Use the latest published, non-draft, non-prerelease GitHub Release
-            # as the reference. This enforces a real minimum interval of 168 hours.
+            # as the reference. The 60-hour minimum (not 72) leaves room for GitHub
+            # starting scheduled runs hours late, so the third day is never skipped.
             latest_release=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.published_at' 2>/dev/null || true)
             if [[ -z "$latest_release" ]]; then
               echo "No previous published release found; allowing the first build."
@@ -52,7 +53,7 @@ jobs:
               elapsed_seconds=$(( now_epoch - latest_epoch ))
               echo "Latest release: $latest_release"
               echo "Elapsed since latest release: $(( elapsed_seconds / 3600 )) hours"
-              if (( elapsed_seconds >= 604800 )); then
+              if (( elapsed_seconds >= 216000 )); then
                 run_build=true
                 publish_release=true
               fi
