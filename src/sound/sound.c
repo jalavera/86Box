@@ -219,6 +219,7 @@ static const SOUND_CARD sound_cards[] = {
     { &ess_488_device               },
     { &ess_1488_device              },
     { &imfc_device                  },
+    { &imfc_hle_device              },
     { &ibm_speech_device            },
     { &ssi2001_device               },
     { &thunderboard_device          },
@@ -909,6 +910,12 @@ sound_in_remove_source(void (*mix)(int16_t *buffer, int frames, int rate, void *
             return;
         }
     }
+}
+
+int
+sound_in_line_connected(void)
+{
+    return sound_in_sources_num != 0;
 }
 
 /* frames of the line in at rate, meant to be heard from emulated time ts on */

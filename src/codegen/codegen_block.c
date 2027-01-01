@@ -439,7 +439,7 @@ link_set_keep(codegen_link_slot_t *slot)
         codegen_link_site_set[site] = link_set_free[--link_set_free_nr];
         set                         = &codegen_link_sets[codegen_link_site_set[site]];
         memset(set, 0, sizeof(codegen_link_set_t));
-#        if defined(__aarch64__) || defined(_M_ARM64)
+#        if defined(__aarch64__) || defined(_M_ARM64) || defined(__loongarch_lp64)
         slot->set = set->e[1].set = set->e[2].set = codegen_link_site_set[site];
 #        endif
         set->e[0] = *slot;
@@ -1502,6 +1502,7 @@ codegen_check_flush(page_t *page, UNUSED(uint64_t mask), UNUSED(uint32_t phys_ad
     }
 
     page_store_fast_clear(page);
+    mem_track_writes(page);
     if (page->code_present_mask & page->dirty_mask)
         remove_from_evict_list = 1;
     page->code_present_mask &= ~page->dirty_mask;
@@ -1914,6 +1915,7 @@ codegen_block_end_recompile(codeblock_t *block)
     codegen_timing_block_end();
     codegen_exit_end_charge_apply(ir_data, codegen_block_cycles - drain_from);
     codegen_accumulate_timing(ir_data);
+    codegen_accumulate_again_apply(ir_data);
 
     if (block->flags & CODEBLOCK_IN_DIRTY_LIST)
         block_dirty_list_remove(block);

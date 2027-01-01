@@ -1016,7 +1016,7 @@ loadcsjmp(uint16_t seg, uint32_t old_pc)
             type  = segdat[2] & 0x0f00;
             newpc = segdat[0];
             if (type & 0x0800)
-                newpc |= (segdat[3] << 16);
+                newpc |= ((uint32_t) segdat[3] << 16);
             switch (type) {
                 case 0x0400: /* Call gate */
                 case 0x0c00:
@@ -1353,7 +1353,7 @@ loadcscall(uint16_t seg, uint32_t old_pc, int is32)
         type  = segdat[2] & 0x0f00;
         newpc = segdat[0];
         if (type & 0x0800)
-            newpc |= segdat[3] << 16;
+            newpc |= (uint32_t) segdat[3] << 16;
 
         x86seg_log("Code seg call - %04X - %04X %04X %04X\n", seg, segdat[0], segdat[1], segdat[2]);
         if (segdat[2] & 0x1000) {
@@ -2194,43 +2194,12 @@ cs_load_cache_fill(uint16_t seg, uint32_t addr, const uint16_t *segdat)
     e->use32 = use32;
 }
 
-/* Where the aligned push of width bytes at a goes: the writememw() /
-   writememl() hit, or on a page holding code (page_lookup) a 64-byte chunk
-   where mem_write_ramw_page() / mem_write_raml_page() would store the data
-   and change no mask: no code in it, and all its bytes dirty
-   (store_full_mask) or the pushed ones (store_fast_mask). *tracked is set
-   for those, which writememwl() / writememll() reach with no breakpoint
-   armed and no entry held for the page. NULL when the C path is to run. */
+/* Where the aligned push of width bytes at a goes, NULL when the C path is to
+   run */
 static inline uint8_t *
 far_pm_fast_push_ptr(uint32_t a, uint32_t width, int *tracked)
 {
-    const uintptr_t w = writelookup2[a >> 12];
-#ifndef USE_GDBSTUB
-    const page_t *p;
-    uint32_t      c;
-    uint64_t      bytes;
-#endif
-
-    *tracked = 0;
-    if (a & (width - 1))
-        return NULL;
-    if (w != (uintptr_t) LOOKUP_INV)
-        return (uint8_t *) (w + a);
-#ifdef USE_GDBSTUB
-    return NULL;
-#else
-    p = page_lookup[a >> 12];
-    if (!p || cpu_dr_armed || (mem_held_num && mem_held_write_listed(a >> 12)))
-        return NULL;
-    c = (a >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK;
-    if (!((p->store_full_mask >> c) & 1)) {
-        bytes = (((uint64_t) 1 << width) - 1) << (a & PAGE_BYTE_MASK_MASK);
-        if (!((p->store_fast_mask >> c) & 1) || ((p->byte_dirty_mask[c] & bytes) != bytes))
-            return NULL;
-    }
-    *tracked = 1;
-    return &p->mem[a & 0xfff];
-#endif
+    return (a & (width - 1)) ? NULL : mem_direct_store_ptr(a, width, tracked);
 }
 
 /* What writememwl() / writememll() leave besides the store */
@@ -2735,7 +2704,7 @@ pmodeint(int num, int soft)
                 flushmmucache_ring3();
             oldcpl = CPL;
             if (type > 0x0800)
-                cpu_state.pc = segdat[0] | (segdat[3] << 16);
+                cpu_state.pc = segdat[0] | ((uint32_t) segdat[3] << 16);
             else
                 cpu_state.pc = segdat[0];
             set_use32(segdat2[3] & 0x40);

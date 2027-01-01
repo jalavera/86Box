@@ -2744,7 +2744,7 @@ load_floppy_and_cdrom_drives(void)
         cdrom[c].bus_type = hdd_string_to_bus(s, 1);
 
         sprintf(temp, "cdrom_%02i_speed", c + 1);
-        cdrom[c].speed = ini_section_get_int(cat, temp, 8);
+        int cdrom_speed = ini_section_get_int(cat, temp, 8);
 
         sprintf(temp, "cdrom_%02i_dvd_speed", c + 1);
         cdrom[c].dvd_speed = ini_section_get_int(cat, temp, 2);
@@ -2769,7 +2769,8 @@ load_floppy_and_cdrom_drives(void)
             p = "goldstar_r560b";
         else if (!strcmp(p, "toshiba_6720b"))
             p = "toshiba_6702b";
-        int cdrom_type = cdrom_get_from_internal_name(p);
+        int cdrom_type = cdrom_get_from_config(p, &cdrom_speed);
+        cdrom[c].speed = cdrom_speed;
         if (cdrom_type == -1) {
             cdrom_type = cdrom_get_from_name(p);
             if (cdrom_type == -1)
@@ -4517,8 +4518,8 @@ save_machine(void)
     ini_section_set_string(cat, "machine", p);
 
     ini_section_set_string(cat, "cpu_family", cpu_f->internal_name);
-    ini_section_set_uint(cat, "cpu_speed", machines[machine].init == machine_pc9801da_init
-                                             ? cpu_board_speed(machine, cpu_f, &cpu_f->cpus[cpu])
+    ini_section_set_uint(cat, "cpu_speed", cpu_follows_board(machine)
+                                             ? cpu_board_speed(machine, &cpu_f->cpus[cpu])
                                              : cpu_f->cpus[cpu].rspeed);
     ini_section_set_double(cat, "cpu_multi", cpu_f->cpus[cpu].multi);
     if (cpu_override)
